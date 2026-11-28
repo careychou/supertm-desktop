@@ -1,5 +1,10 @@
 # Release notes
 
+## 1.4.13
+
+### Sub-agents waiting for a place say "Waiting in queue…"
+- When a task fans out to more sub-agents than **Max concurrent model calls**, the ones past the limit now say **Waiting in queue…** until they get a place, so it is clear they have not started yet. Under the limit nothing changes
+
 ## 1.4.12
 
 - **Turn times on the turn rail:** hovering a tick on the right-hand turn rail now shows when that turn was (e.g. "Thu, Nov 26, 2026, 15:49:12"), and the pinned prompt at the top shows a short form ("Today 10:42", "Nov 26 15:49"). New prompts keep the time they were sent. Chats imported from GitHub Copilot or Claude Code take each prompt's time from the source log. Older chats use the time the turn finished from the recall index, labelled "Finished …" (and "~" in the short form); turns with no reliable time show none.

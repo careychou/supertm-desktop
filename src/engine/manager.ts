@@ -116,7 +116,12 @@ export class AgentManager implements AgentOps {
     entry.done = (async () => {
       let free: (() => void) | undefined
       try {
-        if (opts.depth === 1) free = await this.slots.acquire(controller.signal)
+        if (opts.depth === 1) {
+          const queued = this.slots.full
+          if (queued) this.o.hooks.onEvent({ kind: 'agent_wait', agentId: id, waiting: true })
+          free = await this.slots.acquire(controller.signal)
+          if (queued) this.o.hooks.onEvent({ kind: 'agent_wait', agentId: id, waiting: false })
+        }
         info.finalText = await runLoop({
           agentId: id, model: this.o.model, adapter: this.o.adapter, sem: this.sem, hooks: this.o.hooks,
           tools, signal: controller.signal, maxTurns: () => this.o.maxTurnsSub, maxTokens: () => this.o.maxOutputTokens ?? 0, reasoning: this.o.reasoning,

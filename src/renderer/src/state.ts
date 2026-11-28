@@ -5,7 +5,7 @@ export type Item =
   | { t: 'answer'; text: string }
   | { t: 'assistant'; agentId: string; text: string; reasoning: string; closed?: boolean }
   | { t: 'tool'; agentId: string; callId: string; name: string; args: string; output?: string; ok?: boolean }
-  | { t: 'agent'; agentId: string; name: string; mode: string; prompt: string; status: string; finalText: string; children: Item[] }
+  | { t: 'agent'; agentId: string; name: string; mode: string; prompt: string; status: string; finalText: string; children: Item[]; /** Waiting in queue: Max concurrent model calls sub-agents are already running. */ waiting?: boolean }
   | { t: 'error'; text: string }
   /** A model call is being tried again; shown while it waits, removed once a reply, step or error arrives. */
   | { t: 'retry'; agentId: string; text: string }
@@ -86,13 +86,18 @@ export function applyEvent(prev: Item[], e: AgentEvent): Item[] {
     case 'agent_start':
       container(items, e.parentId ?? 'main').push({ t: 'agent', agentId: e.agentId, name: e.name, mode: e.mode, prompt: e.prompt, status: 'running', finalText: '', children: [] })
       break
+    case 'agent_wait': {
+      const a = findAgent(items, e.agentId)
+      if (a) a.waiting = e.waiting
+      break
+    }
     case 'agent_end': {
       if (e.agentId === 'main') {
         if (e.status === 'cancelled') items.push({ t: 'error', text: 'Stopped.' })
         break
       }
       const a = findAgent(items, e.agentId)
-      if (a) { a.status = e.status; a.finalText = e.finalText }
+      if (a) { a.status = e.status; a.finalText = e.finalText; a.waiting = false }
       break
     }
     case 'error':

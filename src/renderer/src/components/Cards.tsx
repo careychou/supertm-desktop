@@ -155,6 +155,7 @@ export function AgentCard({ it }: { it: Extract<Item, { t: 'agent' }> }) {
       </button>
       {open && (
         <div className="agent-body">
+          {running && it.waiting && !it.children.length && <div className="muted"><i>Waiting in queue…</i></div>}
           <ItemList items={it.children} live={running} />
           {!running && it.finalText && it.status !== 'completed' && <div className="err">{it.finalText}</div>}
         </div>
