@@ -245,7 +245,9 @@ function registerIpc() {
     const session = store.getSession(id)
     const l = live.get(id)
     if (session) plugins?.checkFolder(session.cwd)
-    return { session, items: store.loadUiItems(id), busy: l?.isBusy ?? false, tokens: l ? l.tokenEstimate : estimateTokens(store.loadMessages(id)) }
+    let turnTimes: Record<number, number> = {}
+    try { turnTimes = store.turnTimes(id) } catch { /* times are cosmetic */ }
+    return { session, items: store.loadUiItems(id), busy: l?.isBusy ?? false, tokens: l ? l.tokenEstimate : estimateTokens(store.loadMessages(id)), turnTimes }
   })
   ipcMain.handle('createSession', (_e, o: { cwd: string; model: string; reasoning?: Effort; mode?: Mode; memory?: Memory }) => {
     const now = Date.now()

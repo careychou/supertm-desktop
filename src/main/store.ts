@@ -270,6 +270,19 @@ export class Store {
     for (const e of entriesFromItems(this.loadUiItems(sessionId) as any[], ts)) n += Number(ins.run(sessionId, e.turn, e.user, e.answer, e.tools, e.ts).changes)
     return n
   }
+  /**
+   * When each UI turn of a chat finished, from the recall index (turn → epoch ms), for chats saved before prompts kept
+   * their own time. A time shared by several turns is the chat's last-updated time from a backfill, not a real turn
+   * time, so it is left out.
+   */
+  turnTimes(sessionId: string): Record<number, number> {
+    const rows = this.db.prepare('SELECT turn, ts FROM turn_index WHERE session_id = ? AND ts > 0').all(sessionId) as Array<{ turn: number; ts: number }>
+    const seen = new Map<number, number>()
+    for (const r of rows) seen.set(r.ts, (seen.get(r.ts) ?? 0) + 1)
+    const out: Record<number, number> = {}
+    for (const r of rows) if (seen.get(r.ts) === 1) out[r.turn] = r.ts
+    return out
+  }
   clearTurnIndex(sessionId: string) {
     this.db.prepare('DELETE FROM turn_index WHERE session_id = ?').run(sessionId)
   }

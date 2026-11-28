@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { currentTurn, jumpTarget, turnSummaries } from '../src/renderer/src/turns'
+import { currentTurn, jumpTarget, turnSummaries, turnTime, withTurnTimes } from '../src/renderer/src/turns'
 import type { Item } from '../src/renderer/src/state'
 
 describe('turn navigation', () => {
@@ -31,5 +31,22 @@ describe('turn navigation', () => {
     expect(jumpTarget(tops, 0, -1)).toBeNull()
     expect(jumpTarget(tops, 500, 1)).toBe(2)
     expect(jumpTarget(tops, 1200, 1)).toBeNull()
+  })
+
+  it('shows when each turn was, filling older prompts from the recall index', () => {
+    const items: Item[] = [
+      { t: 'user', text: 'old one' },
+      { t: 'assistant', agentId: 'main', text: 'a', reasoning: '' },
+      { t: 'user', text: 'kept', at: 5 },
+      { t: 'user', text: 'no index row' },
+    ]
+    const filled = withTurnTimes(items, { 0: 100, 1: 200 })
+    expect(turnSummaries(filled).map((t) => [t.at, t.approx])).toEqual([[100, true], [5, undefined], [undefined, undefined]])
+    expect(withTurnTimes(items, {})).toBe(items)
+    const now = new Date(2026, 10, 28, 12, 0).getTime()
+    expect(turnTime(new Date(2026, 10, 28, 9, 5).getTime(), now)).toBe('Today 09:05')
+    expect(turnTime(new Date(2026, 10, 27, 18, 30).getTime(), now)).toBe('Yesterday 18:30')
+    expect(turnTime(new Date(2026, 10, 2, 7, 0).getTime(), now)).toBe('Nov 2 07:00')
+    expect(turnTime(new Date(2025, 0, 9, 7, 0).getTime(), now)).toBe('Jan 9, 2025 07:00')
   })
 })

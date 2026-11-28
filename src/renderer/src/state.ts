@@ -1,7 +1,7 @@
 import type { AgentEvent, AttachMeta } from '../../shared/api'
 
 export type Item =
-  | { t: 'user'; text: string; attachments?: AttachMeta[] }
+  | { t: 'user'; text: string; attachments?: AttachMeta[]; /** When the prompt was sent (epoch ms); missing on chats from before this was kept. */ at?: number; /** `at` came from when the turn finished (recall index), not from the prompt. */ atApprox?: boolean }
   | { t: 'answer'; text: string }
   | { t: 'assistant'; agentId: string; text: string; reasoning: string; closed?: boolean }
   | { t: 'tool'; agentId: string; callId: string; name: string; args: string; output?: string; ok?: boolean }

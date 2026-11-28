@@ -18,7 +18,7 @@ const str = (v: unknown) => (typeof v === 'string' ? v : v == null ? '' : JSON.s
 const ms = (v: unknown, fallback = 0) => { const t = typeof v === 'number' ? v : Date.parse(String(v ?? '')); return Number.isFinite(t) ? t : fallback }
 
 type UiItem =
-  | { t: 'user'; text: string }
+  | { t: 'user'; text: string; at?: number }
   | { t: 'assistant'; agentId: 'main'; text: string; reasoning: string; closed: true }
   | { t: 'tool'; agentId: 'main'; callId: string; name: string; args: string; output?: string; ok?: boolean }
   | { t: 'compact'; auto: true; model: string; summarized: number; dropped: number; before: number; after: number; summary: string }
@@ -38,11 +38,12 @@ export class Converter {
   private tools = new Map<string, Extract<UiItem, { t: 'tool' }>>()
   constructor(private model: string) {}
 
-  user(text: string) {
+  /** `at` is when the other tool recorded the prompt (epoch ms), shown on the turn rail. */
+  user(text: string, at?: number) {
     text = text.trim()
     if (!text) return
     this.turns.push({ user: text, texts: [], tools: [] })
-    this.items.push({ t: 'user', text })
+    this.items.push(at ? { t: 'user', text, at } : { t: 'user', text })
   }
   private cur() { if (!this.turns.length) this.user(CONTINUED); return this.turns[this.turns.length - 1] }
   assistant(text: string, reasoning = '') {
@@ -252,7 +253,7 @@ export async function convertCopilotEvents(file: string, model: string): Promise
     const d = e?.data ?? {}
     if (e.agentId || d.parentToolCallId) continue
     switch (e.type) {
-      case 'user.message': if (!d.source) c.user(str(d.content)); break
+      case 'user.message': if (!d.source) c.user(str(d.content), ms(e.timestamp) || undefined); break
       case 'assistant.message':
         c.assistant(str(d.content), str(d.reasoningText))
         for (const r of d.toolRequests ?? []) c.toolCall(r.toolCallId, r.name, r.arguments)
@@ -264,9 +265,11 @@ export async function convertCopilotEvents(file: string, model: string): Promise
   return c.done()
 }
 
-function convertCopilotTurns(rows: Array<{ user_message: string | null; assistant_response: string | null }>, model: string): Converted {
+/** The store keeps `timestamp` as SQLite UTC text ("YYYY-MM-DD HH:MM:SS"). */
+const sqliteUtc = (v: unknown) => (typeof v === 'string' && /^\d{4}-\d\d-\d\d \d/.test(v) ? ms(`${v.replace(' ', 'T')}Z`) : ms(v))
+function convertCopilotTurns(rows: Array<{ user_message: string | null; assistant_response: string | null; timestamp?: string | null }>, model: string): Converted {
   const c = new Converter(model)
-  for (const r of rows) { c.user(r.user_message ?? ''); c.assistant(r.assistant_response ?? '') }
+  for (const r of rows) { c.user(r.user_message ?? '', sqliteUtc(r.timestamp) || undefined); c.assistant(r.assistant_response ?? '') }
   return c.done()
 }
 
@@ -363,7 +366,7 @@ export async function convertClaude(file: string, model: string): Promise<Conver
     if (e.type === 'user') {
       if (e.isCompactSummary) { c.compaction(claudeUserText(content)); continue }
       if (Array.isArray(content)) for (const b of content) if (b?.type === 'tool_result') c.toolResult(b.tool_use_id, Array.isArray(b.content) ? b.content.map((x: any) => x?.text ?? '').join('\n') : b.content, !b.is_error)
-      if (realPrompt(e)) c.user(claudeUserText(content))
+      if (realPrompt(e)) c.user(claudeUserText(content), ms(e.timestamp) || undefined)
     } else if (e.type === 'assistant' && Array.isArray(content)) {
       for (const b of content) {
         if (b?.type === 'text') c.assistant(b.text ?? '')
@@ -429,11 +432,12 @@ export async function importExternal(store: Store, kind: ExternalSource, root: s
   }
   const stateDir = path.join(root, 'session-state')
   const meta = withCopilotDb(root, (db) => {
-    const m = new Map<string, { cwd: string; summary: string; created: number; updated: number; turns: Array<{ user_message: string | null; assistant_response: string | null }> }>()
+    const m = new Map<string, { cwd: string; summary: string; created: number; updated: number; turns: Array<{ user_message: string | null; assistant_response: string | null; timestamp?: string | null }> }>()
     if (!db) return m
     const hasTurns = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns'").get()
     const one = db.prepare('SELECT * FROM sessions WHERE id = ?')
-    const turns = hasTurns ? db.prepare('SELECT user_message, assistant_response FROM turns WHERE session_id = ? ORDER BY turn_index') : null
+    const hasTs = hasTurns && (db.prepare("SELECT name FROM pragma_table_info('turns')").all() as any[]).some((c) => c.name === 'timestamp')
+    const turns = hasTurns ? db.prepare(`SELECT user_message, assistant_response${hasTs ? ', timestamp' : ''} FROM turns WHERE session_id = ? ORDER BY turn_index`) : null
     for (const id of ids) {
       const s = one.get(id) as any
       if (s) m.set(id, { cwd: s.cwd ?? '', summary: s.summary ?? '', created: ms(s.created_at), updated: ms(s.updated_at), turns: (turns?.all(id) as any[]) ?? [] })

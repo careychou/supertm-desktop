@@ -6,7 +6,7 @@ import { applyEvent, runningBackground, settle, type Item } from './state'
 import { ItemList } from './components/Cards'
 import { CwdContext } from './Markdown'
 import { TurnRail } from './components/TurnRail'
-import { jumpTurn } from './turns'
+import { jumpTurn, withTurnTimes } from './turns'
 import { Composer, type Effort, type Mode } from './components/Composer'
 import { MemoryModal } from './components/MemoryModal'
 import { emptyMemory, parseMemory, serializeMemory, type Memory } from '../../shared/memory'
@@ -26,7 +26,7 @@ const SUGGESTIONS = [
 ]
 /** A prompt sent while the chat was working; it joins the conversation at the agent's next step. */
 type Queued = { qid: string; text: string; attachments?: AttachMeta[] }
-const userItem = (text: string, attachments?: AttachMeta[]): Item => (attachments?.length ? { t: 'user', text, attachments } : { t: 'user', text })
+const userItem = (text: string, attachments?: AttachMeta[]): Item => (attachments?.length ? { t: 'user', text, attachments, at: Date.now() } : { t: 'user', text, at: Date.now() })
 const SIDE_MIN = 220, SIDE_MAX = 560, SIDE_DEFAULT = 300
 const base = (p: string) => p.split('/').filter(Boolean).pop() ?? p
 
@@ -215,7 +215,7 @@ export function App() {
     const r = await window.desk.openSession(id)
     const bg = bgRef.current.get(id)
     bgRef.current.delete(id)
-    const its = bg ? bg.items : (r.items as Item[])
+    const its = bg ? bg.items : withTurnTimes(r.items as Item[], r.turnTimes)
     setCurrent(r.session); setItems(r.busy ? its : settle(its)); setBusy(r.busy); setPerms(r.busy ? bg?.perms ?? [] : []); setAsks(r.busy ? bg?.asks ?? [] : []); setTokens(bg?.tokens ?? r.tokens)
     stick.current = true
   }

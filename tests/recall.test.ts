@@ -115,6 +115,13 @@ describe('recall: store index and search', () => {
     expect(store.searchTurns('legend', 'session', 'a')[0].turn).toBe(3)
     expect(store.searchTurns('summary compacted', 'session', 'a')).toEqual([])
   })
+  it('gives each turn its index time for the turn rail, leaving out a time shared by backfilled turns', () => {
+    store.createSession(row('a'))
+    store.saveMessages('a', [...turn('one', 'A.'), ...turn('two', 'B.')]); store.indexSession('a', undefined, 1000)
+    expect(store.turnTimes('a')).toEqual({})
+    store.saveMessages('a', [...turn('one', 'A.'), ...turn('two', 'B.'), ...turn('three', 'C.')]); store.indexSession('a', undefined, 2000)
+    expect(store.turnTimes('a')).toEqual({ 2: 2000 })
+  })
   it('re-indexing an unchanged chat writes nothing; a changed answer replaces the row', () => {
     store.createSession(row('a'))
     store.saveMessages('a', turn('Find zebra counts', 'Working'))

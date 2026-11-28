@@ -1,6 +1,6 @@
 import type { Item } from './state'
 
-export interface TurnSummary { prompt: string; reply: string }
+export interface TurnSummary { prompt: string; reply: string; at?: number; approx?: boolean }
 
 const oneLine = (s: string, max: number) => {
   const t = s.replace(/[#>*_`]+/g, '').replace(/\s+/g, ' ').trim()
@@ -11,13 +11,50 @@ const oneLine = (s: string, max: number) => {
 export function turnSummaries(items: Item[]): TurnSummary[] {
   const out: TurnSummary[] = []
   for (const it of items) {
-    if (it.t === 'user') out.push({ prompt: oneLine(it.text || (it.attachments ?? []).map((a) => a.name).join(', '), 160), reply: '' })
+    if (it.t === 'user') {
+      const s: TurnSummary = { prompt: oneLine(it.text || (it.attachments ?? []).map((a) => a.name).join(', '), 160), reply: '' }
+      if (it.at) { s.at = it.at; if (it.atApprox) s.approx = true }
+      out.push(s)
+    }
     else if (it.t === 'assistant' && it.agentId === 'main' && it.text.trim() && out.length && !out[out.length - 1].reply) {
       out[out.length - 1].reply = oneLine(it.text.split('\n').find((l) => l.trim()) ?? '', 140)
     }
   }
   return out
 }
+
+/**
+ * Gives prompts saved without a time (chats from before prompts kept one) the time their turn finished, from the
+ * recall index (UI turn → epoch ms). Returns the same array when nothing changes.
+ */
+export function withTurnTimes(items: Item[], times?: Record<number, number>): Item[] {
+  if (!times || !Object.keys(times).length) return items
+  let turn = -1, changed = false
+  const out = items.map((it) => {
+    if (it.t !== 'user') return it
+    turn++
+    const ts = times[turn]
+    if (it.at || !ts) return it
+    changed = true
+    return { ...it, at: ts, atApprox: true }
+  })
+  return changed ? out : items
+}
+
+const pad = (n: number) => String(n).padStart(2, '0')
+/** Short local date-time for a turn: "Today 10:42", "Yesterday 18:05", "Nov 26 15:49", or "Nov 26, 2025 15:49" in another year. */
+export function turnTime(at: number, now = Date.now()): string {
+  const d = new Date(at), n = new Date(now)
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()
+  const diff = Math.round((day(n) - day(d)) / 86_400_000)
+  if (diff === 0) return `Today ${hm}`
+  if (diff === 1) return `Yesterday ${hm}`
+  const md = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+  return d.getFullYear() === n.getFullYear() ? `${md} ${hm}` : `${md}, ${d.getFullYear()} ${hm}`
+}
+/** Full local date-time for a tooltip title. */
+export const turnTimeFull = (at: number) => new Date(at).toLocaleString('en-US', { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
 
 /**
  * The turn being read: the last prompt at or above the top of the view (`tops` are prompt offsets, ascending).

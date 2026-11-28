@@ -51,7 +51,8 @@ export interface DeskApi {
   addFolder(): Promise<string | null>
   removeFolder(path: string): Promise<void>
   forkSession(id: string, turn: number): Promise<SessionRow>
-  openSession(id: string): Promise<{ session: SessionRow; items: unknown[]; busy: boolean; tokens: number }>
+  /** `turnTimes`: when each turn finished (UI turn → epoch ms) from the recall index, for prompts saved without their own time. */
+  openSession(id: string): Promise<{ session: SessionRow; items: unknown[]; busy: boolean; tokens: number; turnTimes?: Record<number, number> }>
   renameSession(id: string, title: string): Promise<void>
   reorderSession(id: string, targetId: string, before: boolean): Promise<void>
   /** Files a chat under another chat of the same folder (null = top level), optionally before/after a sibling. False when refused. */

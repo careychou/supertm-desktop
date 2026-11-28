@@ -20,7 +20,7 @@ function copilotFixture() {
     INSERT INTO sessions VALUES ('s1', '/w/one', 'Summary one', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z');
     INSERT INTO sessions VALUES ('s2', '/w/two', NULL, '2026-01-01T00:00:00Z', '2026-01-03T00:00:00Z');
     INSERT INTO sessions VALUES ('empty', '/w', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
-    INSERT INTO turns VALUES ('s2', 0, 'hello two', 'hi there', ''), ('s2', 1, 'more', 'ok', '');`)
+    INSERT INTO turns VALUES ('s2', 0, 'hello two', 'hi there', '2026-01-03 09:15:00'), ('s2', 1, 'more', 'ok', '');`)
   db.close()
   // s1 has an event log (preferred over the turns table), with a sub-agent and a notification to filter out
   const d = path.join(root, 'session-state', 's1')
@@ -28,7 +28,7 @@ function copilotFixture() {
   fs.writeFileSync(path.join(d, 'workspace.yaml'), 'id: s1\ncwd: /w/one\nname: Named chat\nupdated_at: 2026-01-05T00:00:00Z\n')
   jl(path.join(d, 'events.jsonl'), [
     { type: 'session.start', data: {} },
-    { type: 'user.message', data: { content: 'first ask', transformedContent: 'INJECTED first ask' } },
+    { type: 'user.message', timestamp: '2026-01-04T10:00:00Z', data: { content: 'first ask', transformedContent: 'INJECTED first ask' } },
     { type: 'assistant.message', data: { content: 'Let me look.', reasoningText: 'thinking…', toolRequests: [{ toolCallId: 'c1', name: 'bash', arguments: { command: 'ls' } }] } },
     { type: 'assistant.message', agentId: 'sub', data: { content: 'sub-agent chatter' } },
     { type: 'tool.execution_complete', data: { toolCallId: 'c1', success: true, result: { content: 'a.txt' } } },
@@ -88,11 +88,15 @@ describe('Import from GitHub Copilot', () => {
     const items = store.loadUiItems(s1.id) as any[]
     expect(items.map((i) => i.t)).toEqual(['user', 'assistant', 'tool', 'assistant', 'compact', 'user', 'assistant'])
     expect(items[0].text).toBe('first ask')
+    // each prompt keeps the time the other tool recorded, for the turn rail
+    expect(items[0].at).toBe(Date.parse('2026-01-04T10:00:00Z'))
+    expect(items[5].at).toBeUndefined()
     expect(items[2]).toMatchObject({ name: 'bash', output: 'a.txt', ok: true })
     const msgs = store.loadMessages(s1.id)
     expect(msgs[0].content).toContain('Earlier: listed files.')
     expect(msgs.slice(2)).toEqual([{ role: 'user', content: 'second ask' }, { role: 'assistant', content: 'Done.' }])
     expect(store.loadMessages(r.ids[1])).toHaveLength(4)
+    expect((store.loadUiItems(r.ids[1]) as any[]).filter((i) => i.t === 'user').map((i) => i.at)).toEqual([Date.parse('2026-01-03T09:15:00Z'), undefined])
     const other = new Store(path.join(tmp, 'other'))
     expect(other.getSession((await importExternal(other, 'copilot', root, ['s1'], 'm1', '/here')).ids[0])!.cwd).toBe('/here')
     // importing again skips by default instead of adding a second copy
@@ -213,6 +217,7 @@ describe('Import from Claude Code', () => {
     expect(s).toMatchObject({ title: 'My Claude chat', cwd: '/w/proj', updated_at: Date.parse('2026-02-01T00:05:00Z') })
     const items = store.loadUiItems(s.id) as any[]
     expect(items.map((i) => i.t)).toEqual(['user', 'assistant', 'assistant', 'tool', 'assistant'])
+    expect(items[0].at).toBe(Date.parse('2026-02-01T00:00:02Z'))
     expect(items[3]).toMatchObject({ name: 'Bash', output: 'built', ok: true })
     expect(store.loadMessages(s.id)).toEqual([{ role: 'user', content: 'build it & ship' }, { role: 'assistant', content: 'Running.\n\nBuilt.\n\n(Tools used: Bash)' }])
     // already imported: a fork goes under the earlier copy, in its folder, whatever `dest` says
