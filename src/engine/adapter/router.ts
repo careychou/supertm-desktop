@@ -1,3 +1,4 @@
+import type { Decider } from '../decision'
 import type { ChatRequest, Delta, ModelAdapter } from '../types'
 import { OpenAIAdapter, type AdapterConfig } from './openai'
 import { VertexAdapter } from './vertex'
@@ -32,6 +33,14 @@ export class ProviderRouter implements ModelAdapter {
     const a = id ? this.adapters.get(id) : undefined
     if (!a) throw new Error(id ? `model provider "${provider ?? this.home?.name}" is not configured or is disabled (Settings → Model providers)` : 'no model provider is configured (Settings → Model providers)')
     return { adapter: a, model: bare }
+  }
+
+  /** A Gemini decision-model decider on the provider that owns `model`, or null when that provider isn't Vertex. */
+  decider(model: string): Decider | null {
+    try {
+      const { adapter, model: bare } = this.resolve(model)
+      return adapter instanceof VertexAdapter ? adapter.decider(bare) : null
+    } catch { return null }
   }
 
   stream(req: ChatRequest, signal: AbortSignal): AsyncIterable<Delta> {

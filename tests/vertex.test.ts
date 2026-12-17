@@ -4,9 +4,9 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { VertexAdapter, toAnthropic, anthropicDeltas } from '../src/engine/adapter/vertex'
+import { VertexAdapter, toAnthropic, anthropicDeltas, transcript } from '../src/engine/adapter/vertex'
 import { signJwt } from '../src/engine/adapter/vertex-auth'
-import { parseVertexModels, planSpeech } from '../src/shared/providers'
+import { parseVertexModels, planSpeech, planDecision, decisionTable, decisionQuestions, isDecisionId, readAsk, fromFormatted, previewDecision } from '../src/shared/providers'
 import { Assembler } from '../src/engine/adapter/assemble'
 import type { Delta, Message } from '../src/engine/types'
 
@@ -30,6 +30,17 @@ function fakeGoogle(opts: { failFirst?: number } = {}): Promise<{ host: string; 
         hits.push({ url, headers: req.headers, body, raw: b })
         if (url === '/token') { rs.writeHead(200, { 'content-type': 'application/json' }); rs.end(JSON.stringify({ access_token: `tok${++n}`, expires_in: 3600 })); return }
         if (fails > 0) { fails--; rs.writeHead(401); rs.end('{"error":{"message":"expired"}}'); return }
+        if (url.endsWith('/decisions')) {
+          rs.writeHead(200, { 'content-type': 'application/json' })
+          const answers: Record<string, unknown> = {}
+          for (const [id, q] of Object.entries<any>(body.questions)) {
+            answers[id] = q.type === 'noul' ? { type: 'noul', noul: 0.93, confidence: 0.93 }
+              : q.type === 'choice' ? { type: 'choice', choice: Object.keys(q.criteria)[0], confidence: 0.6, probabilities: Object.fromEntries(Object.keys(q.criteria).map((k, i) => [k, i ? 0.4 / (Object.keys(q.criteria).length - 1) : 0.6])) }
+              : { type: 'score', score: 1.1, confidence: 0.82, probabilities: { 0: 0.05, 1: 0.8, 2: 0.15 }, legend: Object.fromEntries(q.criteria.map((c: string, i: number) => [String(i), c])) }
+          }
+          rs.end(JSON.stringify({ answers, usage: { total_input_tokens: 321, total_output_tokens: 0 } }))
+          return
+        }
         if (url.includes(':generateContent')) {
           rs.writeHead(200, { 'content-type': 'application/json' })
           rs.end(JSON.stringify({ candidates: [{ content: { parts: [{ inlineData: { mimeType: 'audio/L16;codec=pcm;rate=24000', data: Buffer.alloc(48000).toString('base64') } }] } }], usageMetadata: { promptTokenCount: 7, candidatesTokenCount: 25 }, modelVersion: 'gemini-3.8-flash-tts' }))
@@ -54,7 +65,9 @@ function fakeGoogle(opts: { failFirst?: number } = {}): Promise<{ host: string; 
           return
         }
         const isDescribe = JSON.stringify(body).includes('eyes for a text-only')
-        rs.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: isDescribe ? 'A red square' : 'ok' } }] })}\n\n`)
+        const isFormat = JSON.stringify(body).includes('decision model that scores them')
+        const formatted = JSON.stringify({ lines: { '2': [{ kind: 'rank', question: 'sales growth', items: ['Central', 'Houston', 'Dallas'] }], '3': [{ kind: 'noul', question: 'Is "Central grew 4%" supported?' }, { kind: 'noul', question: 'Is "Houston grew 3%" supported?' }] } })
+        rs.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: isDescribe ? 'A red square' : isFormat ? '```json\\n' + formatted + '\\n```' : 'ok' } }] })}\n\n`)
         rs.write('data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n')
         rs.end('data: [DONE]\n\n')
       })
@@ -233,6 +246,131 @@ describe('Vertex text-to-speech', () => {
   it('marks -tts models (and the tts flag) as text-to-speech', () => {
     expect(parseVertexModels(['google/gemini-3.8-flash-tts', 'google/gemini-3.1-flash-tts-preview @us-central1', 'google/custom-voice tts', 'google/gemini-3.8-flash']).map((m) => m.tts?.voice ?? null))
       .toEqual(['Kore', 'Kore', 'Kore', null])
+  })
+})
+
+describe('Vertex decision model', () => {
+  it('scores the questions against the conversation via the Decisions API', async () => {
+    const g = await fakeGoogle()
+    const a = new VertexAdapter({ project: 'proj', credentialsPath: keyFile(g.host), models: ['google/gemini-decision-2'], endpoint: g.host })
+    const tools = [{ type: 'function' as const, function: { name: 'read_file', description: 'Read', parameters: { type: 'object', properties: {} } } }]
+    const messages: Message[] = [
+      { role: 'system', content: 'long agent prompt' },
+      { role: 'user', content: 'snack sales last week?' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 't1', type: 'function', function: { name: 'sql', arguments: '{"q":"select"}' } }] },
+      { role: 'tool', tool_call_id: 't1', content: 'Central +4%' },
+      { role: 'assistant', content: 'Central was up 4%.' },
+      { role: 'user', content: '- Is the answer supported by the tool result?\n- Which data? [pos: point of sale | price]\n- How complete? (poor < fair < good)' }
+    ]
+    const { ds, msg } = await collect(a.stream({ model: 'google/gemini-decision-2', tools, messages }, sig()))
+    const call = g.hits[1]
+    expect(call.url).toBe('/v1beta1/projects/proj/locations/global/decisions')
+    expect(call.headers['x-goog-user-project']).toBe('proj')
+    expect(call.body.model).toBe('gemini-decision-2')
+    expect(call.body.questions).toEqual({
+      q1: { type: 'noul', instructions: 'Is the answer supported by the tool result?' },
+      q2: { type: 'choice', instructions: 'Which data?', criteria: { pos: 'point of sale', price: '' } },
+      q3: { type: 'score', instructions: 'How complete?', criteria: ['poor', 'fair', 'good'] }
+    })
+    expect(call.body.input).toContain('TOOL RESULT:\nCentral +4%')
+    expect(call.body.input).toContain('[tool call sql {"q":"select"}]')
+    expect(call.body.input).not.toContain('long agent prompt')
+    expect(call.body.input).not.toContain('Is the answer supported')
+    expect(msg.content).toContain('| Is the answer supported by the tool result? | **Yes** | 93% | yes 93% |')
+    expect(msg.content).toContain('**pos** · unsure')
+    expect(msg.content).toContain('**fair**')
+    expect(msg.content).toContain('<details><summary>Request sent: 3 questions</summary>')
+    expect(msg.content).toContain('"q2": {"type":"choice"')
+    expect(ds).toContainEqual({ type: 'usage', prompt: 321, completion: 0, model: 'google/gemini-decision-2' })
+    expect(ds.at(-1)).toEqual({ type: 'finish', reason: 'stop' })
+    // the request is also reported as an inspectable decision: questions, answers and the exact input judged
+    const dec = ds.find((d) => d.type === 'decision') as Extract<Delta, { type: 'decision' }>
+    expect(dec.report).toMatchObject({ purpose: 'ask', decider: 'google/gemini-decision-2', outcome: 'applied', inputTokens: 321 })
+    expect(dec.report.detail!.input).toBe(call.body.input)
+    expect(dec.report.detail!.questions.q1).toEqual({ type: 'yesno', text: 'Is the answer supported by the tool result?' })
+    expect(dec.report.detail!.answers!.q1).toEqual({ type: 'yesno', yes: 0.93, confidence: 0.93 })
+    expect(dec.report.detail!.answers!.q3).toMatchObject({ type: 'score', level: 'fair' })
+    g.close()
+  })
+
+  it('judges the text below --- instead of the conversation', async () => {
+    const g = await fakeGoogle()
+    const a = new VertexAdapter({ project: 'proj', credentialsPath: keyFile(g.host), models: ['google/gemini-decision-2'], endpoint: g.host })
+    await collect(a.stream({ model: 'google/gemini-decision-2', messages: [{ role: 'user', content: 'old' }, { role: 'assistant', content: 'x' }, { role: 'user', content: 'Is it positive?\n---\nGreat quarter for snacks.' }] }, sig()))
+    expect(g.hits[1].body.input).toBe('Great quarter for snacks.')
+    g.close()
+  })
+
+  it('formats plain-word lines with the helper model, ranks items, and shows what was sent', async () => {
+    const g = await fakeGoogle()
+    const a = new VertexAdapter({ project: 'proj', credentialsPath: keyFile(g.host), models: ['google/gemini-decision-2', 'google/gemini-3.8-flash'], endpoint: g.host })
+    const messages: Message[] = [
+      { role: 'user', content: 'growth by region?' },
+      { role: 'assistant', content: 'Central +4%, Houston +3%, Dallas +1%.' },
+      { role: 'user', content: 'Is the answer clear?\nrank the regions by growth\ncheck each claim against the data' }
+    ]
+    const { ds, msg } = await collect(a.stream({ model: 'google/gemini-decision-2', messages }, sig()))
+    const helper = g.hits.find((h) => h.url.includes('/endpoints/openapi'))!
+    expect(helper.body.model).toBe('google/gemini-3.8-flash')
+    expect(JSON.stringify(helper.body)).toContain('2. rank the regions by growth')
+    expect(JSON.stringify(helper.body)).not.toContain('1. Is the answer clear?')
+    const call = g.hits.find((h) => h.url.endsWith('/decisions'))!
+    expect(Object.keys(call.body.questions)).toEqual(['q1', 'q2_1', 'q2_2', 'q2_3', 'q3', 'q4'])
+    expect(call.body.questions.q2_1).toEqual({ type: 'score', instructions: 'Rate "Central" on: sales growth. 1 = lowest, 10 = highest.', criteria: ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10'] })
+    expect(call.body.questions.q4).toEqual({ type: 'noul', instructions: 'Is "Houston grew 3%" supported?' })
+    expect(msg.content).toContain('| Rank by: sales growth | **1. Central · 2. Houston · 3. Dallas** · unsure')
+    expect(msg.content).toContain('formatted by google/gemini-3.8-flash')
+    expect(msg.content).toContain('_(formatted from your words)_')
+    expect(ds).toContainEqual(expect.objectContaining({ type: 'usage', model: 'google/gemini-decision-2' }))
+    g.close()
+  })
+
+  it('sends plain lines as yes/no when the helper model gives no usable answer', async () => {
+    const g = await fakeGoogle()
+    // a line the fake helper has no JSON for: it replies "ok", which is not JSON
+    const a = new VertexAdapter({ project: 'proj', credentialsPath: keyFile(g.host), models: ['google/gemini-decision-2'], helperModel: 'google/other', endpoint: g.host })
+    const { msg } = await collect(a.stream({ model: 'google/gemini-decision-2', messages: [{ role: 'user', content: 'tell me whether this looks right\n---\nsome text' }] }, sig()))
+    const call = g.hits.find((h) => h.url.endsWith('/decisions'))!
+    expect(call.body.questions).toEqual({ q1: { type: 'noul', instructions: 'tell me whether this looks right' } })
+    expect(msg.content).toContain('**yes/no** _(formatted from your words)_')
+    g.close()
+  })
+
+  it('reads many ways of writing a question', () => {
+    expect(readAsk('Is it good?')).toMatchObject({ kind: 'noul' })
+    expect(readAsk('Which region grew most: Central, Houston or Dallas?')).toMatchObject({ kind: 'choice', text: 'Which region grew most', options: { Central: '', Houston: '', Dallas: '' } })
+    expect(readAsk('Which data? [pos: point of sale | price]')).toMatchObject({ kind: 'choice', options: { pos: 'point of sale', price: '' } })
+    expect(readAsk('Which one [a, b, c]')).toMatchObject({ kind: 'choice', options: { a: '', b: '', c: '' } })
+    expect(readAsk('How complete is it, 1 to 5?')).toMatchObject({ kind: 'score', levels: ['1', '2', '3', '4', '5'] })
+    expect(readAsk('Rate clarity on a scale of 1-10')).toMatchObject({ kind: 'score', levels: ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10'] })
+    expect(readAsk('How clear is it out of 5')).toMatchObject({ kind: 'score', levels: ['1', '2', '3', '4', '5'] })
+    expect(readAsk('How clear? (poor < fair < good)')).toMatchObject({ kind: 'score', levels: ['poor', 'fair', 'good'] })
+    expect(readAsk('Rank Central, Houston and Dallas by growth')).toMatchObject({ kind: 'rank', items: ['Central', 'Houston', 'Dallas'], text: 'growth' })
+    expect(readAsk('Rank [a | b] by size')).toMatchObject({ kind: 'rank', items: ['a', 'b'], text: 'size' })
+    expect(readAsk('Did sales grow 3.5-4%?')).toMatchObject({ kind: 'noul' })
+    expect(readAsk('did the answer get the best region right')).toEqual({ kind: 'noul', text: 'did the answer get the best region right?', source: 'typed' })
+    expect(readAsk('Is the tone neutral or promotional?')).toBeNull()
+    expect(readAsk('rank the regions by growth')).toBeNull()
+    expect(readAsk('check each claim')).toBeNull()
+    expect(() => readAsk('Pick [a | a]')).toThrow(/two options/)
+  })
+
+  it('plans, previews and builds questions', () => {
+    const p = planDecision('1. Is it good?\nconsider tone\nsummarize the risks')
+    expect(p.asks).toEqual([{ kind: 'noul', text: 'Is it good? consider tone', source: 'typed' }, { kind: 'freeform', text: 'summarize the risks' }])
+    expect(() => planDecision('   ')).toThrow(/at least one question/)
+    expect(previewDecision('Is it ok?\nrank the items by value')).toEqual({ ok: true, lines: ['1. yes/no', '2. plain words: a helper model will format it'], freeform: 1 })
+    expect(previewDecision('Pick [a | a]')).toMatchObject({ ok: false })
+    expect(fromFormatted([{ kind: 'choice', question: 'Which?', options: ['x'] }], 'fb')).toEqual([{ kind: 'noul', text: 'Which?', source: 'formatted' }])
+    expect(fromFormatted([], 'fb')).toEqual([{ kind: 'noul', text: 'fb', source: 'formatted' }])
+    expect(fromFormatted([{ kind: 'score', question: 'How?' }], 'fb')[0]).toMatchObject({ levels: ['1', '2', '3', '4', '5'] })
+    expect(Object.keys(decisionQuestions([{ kind: 'rank', text: 't', items: ['a', 'b'] }]))).toEqual(['q1_1', 'q1_2'])
+    expect(isDecisionId('google/gemini-decision-2')).toBe(true)
+    expect(isDecisionId('gemini-decision-2-preview')).toBe(true)
+    expect(isDecisionId('google/gemini-3.8-flash')).toBe(false)
+    expect(parseVertexModels(['google/gemini-decision-2', 'google/my-judge decision', 'google/gemini-3.8-flash']).map((m) => !!m.decision)).toEqual([true, true, false])
+    expect(decisionTable(planDecision('Ok?').asks, {})).toContain('(no answer)')
+    expect(transcript([{ role: 'user', content: 'a'.repeat(50) }], 10)).toMatch(/^\[…earlier conversation cut…\]\na{10}$/)
   })
 })
 

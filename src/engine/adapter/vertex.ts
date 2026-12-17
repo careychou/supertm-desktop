@@ -8,9 +8,10 @@ import { filesAsText, fitRequest, type RequestBudget } from '../content'
 import { OpenAIAdapter } from './openai'
 import { VertexAuth } from './vertex-auth'
 import { anthropicDeltas, toAnthropic, type AnthropicTtl } from './anthropic'
-import { parseVertexModels, planSpeech, speechPrompt, type VertexModel } from '../../shared/providers'
+import { decisionQuestions, decisionRequestBlock, decisionTable, fromFormatted, parseVertexModels, planDecision, planSpeech, speechPrompt, type DecisionAnswer, type DecisionAsk, type DecisionQuestion, type FormattedAsk, type VertexModel } from '../../shared/providers'
 import { stripHints } from '../recall'
 import { sendWithOutputRetry } from '../limits'
+import { GeminiDecider, decisionDetail, type Media, type Question } from '../decision'
 
 export interface VertexConfig {
   project: string
@@ -22,6 +23,8 @@ export interface VertexConfig {
   models: string[]
   /** Model that transcribes images for text-only (`describe`) models. */
   visionModel?: string
+  /** Chat model that formats plain-word decision questions (default: the vision model, else Gemini Flash). */
+  helperModel?: string
   /** Claude prompt-cache TTL; `off` disables cache breakpoints. */
   cacheTtl?: AnthropicTtl
   budget?: () => RequestBudget
@@ -35,6 +38,16 @@ export { toAnthropic, anthropicDeltas, applyPromptCache } from './anthropic'
 
 export const DEFAULT_VISION_MODEL = 'google/gemini-3.8-flash'
 const ANTHROPIC_VERSION = 'vertex-2023-10-16'
+
+const FORMAT_PROMPT =
+  'You turn plain-language questions into structured questions for a decision model that scores them against the conversation. ' +
+  'For each numbered line, output one or more questions. Kinds: "noul" (a yes/no question), "choice" (pick exactly one option; give 2-30 short options), ' +
+  '"score" (rate on ordered levels; give the levels from lowest to highest, e.g. ["1","2","3","4","5"] or ["poor","fair","good"]), ' +
+  '"rank" (order several items; give the items and phrase the question as the criterion, e.g. "sales growth"). ' +
+  'Fill options or items from the conversation when the line refers to them ("the regions", "these items", "each claim"). ' +
+  'A line that asks several things becomes several questions; "check each claim" becomes one yes/no question per claim. ' +
+  'Keep the user\'s meaning and wording; phrase yes/no questions so "yes" means the thing asked holds. ' +
+  'Reply with JSON only: {"lines": {"<line number>": [{"kind": "...", "question": "...", "options": [...], "levels": [...], "items": [...]}]}}'
 
 const DESCRIBE_PROMPT =
   'You are the eyes for a text-only AI model that cannot see this image. Produce a complete, faithful text rendition of it: ' +
@@ -79,16 +92,16 @@ export class VertexAdapter implements ModelAdapter {
     const ms = await this.listModels()
     if (!ms.length) throw new Error('no models configured')
     await this.auth.token(true)
-    const probe = ms.find((m) => !m.startsWith('anthropic/') && !this.model(m).tts) ?? ms[0]
+    const probe = ms.find((m) => !m.startsWith('anthropic/') && !this.model(m).tts && !this.model(m).decision) ?? ms[0]
     for await (const _ of this.stream({ model: probe, messages: [{ role: 'user', content: 'ping' }], maxTokens: 1 }, AbortSignal.timeout(30_000))) { /* drain */ }
     return ms
   }
 
   /** POST with a Bearer token: refresh once on 401, back off on 429/503. */
-  private async post(url: string, body: unknown, signal: AbortSignal): Promise<Response> {
+  private async post(url: string, body: unknown, signal: AbortSignal, headers: Record<string, string> = {}): Promise<Response> {
     for (let attempt = 1; ; attempt++) {
       const tok = await this.auth.token(attempt === 2)
-      const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${tok}` }, body: JSON.stringify(body), signal })
+      const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${tok}`, ...headers }, body: JSON.stringify(body), signal })
       if (r.ok || attempt >= 4 || ![401, 429, 503].includes(r.status) || (r.status === 401 && attempt >= 2)) return r
       await r.body?.cancel().catch(() => {})
       await new Promise((res) => setTimeout(res, r.status === 401 ? 0 : 600 * attempt))
@@ -98,6 +111,7 @@ export class VertexAdapter implements ModelAdapter {
   async *stream(req: ChatRequest, signal: AbortSignal): AsyncIterable<Delta> {
     const m = this.model(req.model)
     if (m.tts) { yield* this.speech(m, req, signal); return }
+    if (m.decision) { yield* this.decide(m, req, signal); return }
     let messages = this.cfg.budget ? fitRequest(req.messages, this.cfg.budget()) : req.messages
     const claude = m.id.startsWith('anthropic/')
     // only Claude reads a PDF as a file; every other model gets its text
@@ -172,6 +186,87 @@ export class VertexAdapter implements ModelAdapter {
     yield { type: 'finish', reason: 'stop' }
   }
 
+  /**
+   * Decision model (Gemini Decisions API, `POST v1beta1/…/locations/global/decisions`). The last prompt holds the
+   * questions (see planDecision). Lines in plain words are first turned into yes/no, pick-one, score or rank questions
+   * by a helper chat model (formatFreeform), which also reads the conversation so it can fill in options such as
+   * "rank the regions". Everything is scored against the text below a `---` line or, without one, against the
+   * conversation so far (user, assistant and tool messages; the system prompt is left out). The reply is a table of
+   * answers plus a collapsed "Request sent" block with exactly what was asked. Tools don't apply, so the turn ends here.
+   */
+  private async *decide(m: VertexModel, req: ChatRequest, signal: AbortSignal): AsyncIterable<Delta> {
+    const idx = req.messages.map((x) => x.role).lastIndexOf('user')
+    const last = req.messages[idx] as Extract<Message, { role: 'user' }> | undefined
+    // only the typed text holds questions; attached documents and captions are part of what is judged
+    const typed = Array.isArray(last?.content) ? (last.content.find((p) => p.type === 'text') as { text: string } | undefined)?.text ?? '' : last?.content ?? ''
+    const docs = (stripHints(typed).match(ATTACHMENT_RE) ?? []).join('\n\n')
+    const plan = planDecision(stripHints(typed).replace(ATTACHMENT_RE, ''))
+    const media = decisionMedia(last?.content)
+    const history = req.messages.slice(0, Math.max(idx, 0))
+    const text = [plan.input ?? transcript(history), docs].filter((s) => s.trim()).join('\n\n')
+    if (!text.trim() && !media.length) throw new Error(`${m.id} needs something to judge: chat first, or put the text to judge below a --- line`)
+    let asks = plan.asks
+    const helper = this.cfg.helperModel?.trim() || this.cfg.visionModel?.trim() || DEFAULT_VISION_MODEL
+    if (asks.some((a) => a.kind === 'freeform')) {
+      const f = await this.formatFreeform(asks, text, helper, signal)
+      asks = f.asks
+      if (f.usage) yield f.usage
+    }
+    const questions = decisionQuestions(asks)
+    // the same decider the harness checks use (Settings → Decision checks), so both send identical requests
+    const cardQs = toCardQuestions(questions)
+    const t0 = Date.now()
+    const r = await this.decider(m.id).decide({ input: text, media, questions: cardQs }, signal)
+    const nq = Object.keys(questions).length
+    yield { type: 'decision', report: { purpose: 'ask', decider: m.id, outcome: 'applied', ms: Date.now() - t0, inputTokens: r.inputTokens, summary: `You asked ${nq} question${nq === 1 ? '' : 's'}; the table below has the answers.${media.length ? ` ${media.length} attachment${media.length === 1 ? ' was' : 's were'} sent too.` : ''}`, detail: decisionDetail({ input: text, questions: cardQs }, r.answers) } }
+    const j: any = { usage: { total_input_tokens: r.inputTokens } }
+    const answers = (r.raw ?? {}) as Record<string, DecisionAnswer>
+    const over = plan.input !== undefined ? 'the text below ---' : `the conversation (${history.filter((x) => x.role !== 'system').length} messages)`
+    const extra = media.length ? ` + ${media.length} attachment${media.length === 1 ? '' : 's'}` : ''
+    const tokens = j.usage?.total_input_tokens ?? 0
+    const n = asks.length
+    yield { type: 'text', text: `⚖️ Decided by \`${m.id}\` · ${n} question${n === 1 ? '' : 's'} over ${over}${extra} · ${tokens.toLocaleString('en-US')} input tokens\n\n${decisionTable(asks, answers)}\n\n${decisionRequestBlock(asks, questions, `${over}${extra}`, asks.some((a) => a.kind !== 'freeform' && a.source === 'formatted') ? helper : undefined)}\n\nThe model judges only the text it was given; it does not check facts elsewhere. Below 80% confidence an answer is marked unsure.` }
+    yield { type: 'usage', prompt: tokens, completion: 0, model: m.id }
+    yield { type: 'finish', reason: 'stop' }
+  }
+
+  /**
+   * Formats the plain-word lines with a helper chat model. It sees the end of the conversation so a line like
+   * "rank the regions by growth" gets its items from what was discussed. Its JSON is checked by fromFormatted;
+   * if the call fails, each plain line is sent as a yes/no question so the user still gets an answer.
+   */
+  private async formatFreeform(asks: DecisionAsk[], context: string, helper: string, signal: AbortSignal): Promise<{ asks: DecisionAsk[]; usage?: Delta }> {
+    const lines = asks.map((a, i) => (a.kind === 'freeform' ? `${i + 1}. ${a.text}` : '')).filter(Boolean).join('\n')
+    const ctx = context.length > 20_000 ? `…${context.slice(-20_000)}` : context
+    const prompt = `${FORMAT_PROMPT}\n\n<conversation>\n${ctx}\n</conversation>\n\n<lines>\n${lines}\n</lines>`
+    let out = '', usage: Delta | undefined
+    try {
+      for await (const d of this.stream({ model: helper, messages: [{ role: 'user', content: prompt }], maxTokens: 4000, reasoning: 'off' }, signal)) {
+        if (d.type === 'text') out += d.text
+        else if (d.type === 'usage') usage = { ...d, model: d.model ?? helper }
+      }
+      const json = JSON.parse((/\{[\s\S]*\}/.exec(out) ?? ['{}'])[0]) as { lines?: Record<string, FormattedAsk[]> }
+      const result: DecisionAsk[] = []
+      asks.forEach((a, i) => {
+        if (a.kind !== 'freeform') { result.push(a); return }
+        const got = json.lines?.[String(i + 1)]
+        result.push(...fromFormatted(Array.isArray(got) ? got : got ? [got as FormattedAsk] : [], a.text))
+      })
+      return { asks: result, usage }
+    } catch (e) {
+      if (signal.aborted) throw e
+      return { asks: asks.map((a) => (a.kind === 'freeform' ? { kind: 'noul', text: a.text, source: 'formatted' } : a)), usage }
+    }
+  }
+
+  /** A decider for a Gemini decision model on this provider: same project, key and retries as chat calls. */
+  decider(modelId: string): GeminiDecider {
+    return new GeminiDecider({
+      model: modelId, project: this.cfg.project, endpoint: this.cfg.endpoint ? this.host('global') : undefined,
+      post: (url, body, signal, headers) => this.post(url, body, signal ?? new AbortController().signal, headers)
+    })
+  }
+
   /** Swaps image parts for text transcriptions by the vision model (cached per image). */
   private async describeImages(msgs: Message[], signal: AbortSignal): Promise<Message[]> {
     const vm = this.cfg.visionModel?.trim() || DEFAULT_VISION_MODEL
@@ -214,6 +309,50 @@ export function toWav(data: Buffer, mime: string): Buffer {
   h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(1, 22); h.writeUInt32LE(rate, 24)
   h.writeUInt32LE(rate * 2, 28); h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34); h.write('data', 36); h.writeUInt32LE(data.length, 40)
   return Buffer.concat([h, data])
+}
+
+/** Most characters of conversation sent to a decision model (it reads up to ~256K tokens); older text is cut first. */
+export const DECISION_MAX_CHARS = 600_000
+
+/**
+ * The conversation as plain text for a decision model: user and assistant turns, the assistant's tool calls and
+ * the tool results (that's the evidence), without the system prompt or recall hints. Keeps the newest text.
+ */
+export function transcript(msgs: Message[], max = DECISION_MAX_CHARS): string {
+  const parts: string[] = []
+  for (const m of msgs) {
+    if (m.role === 'system') continue
+    if (m.role === 'user') parts.push(`USER:\n${stripHints(textOf(m.content)).trim()}`)
+    else if (m.role === 'assistant') {
+      const calls = (m.tool_calls ?? []).map((c) => `[tool call ${c.function.name} ${c.function.arguments.slice(0, 2000)}]`).join('\n')
+      const t = [textOf(m.content).trim(), calls].filter(Boolean).join('\n')
+      if (t) parts.push(`ASSISTANT:\n${t}`)
+    } else if (m.role === 'tool') parts.push(`TOOL RESULT:\n${m.content}`)
+  }
+  const all = parts.join('\n\n')
+  return all.length > max ? `[…earlier conversation cut…]\n${all.slice(all.length - max)}` : all
+}
+
+const ATTACHMENT_RE = /<attachment name="[^"]*"[^>]*>[\s\S]*?<\/attachment>/g
+
+/** Images and PDFs attached to the questions prompt (GeminiDecider turns them into the Decisions API's content shape). */
+function decisionMedia(content: string | ContentPart[] | null | undefined): Media[] {
+  if (!Array.isArray(content)) return []
+  const out: Media[] = []
+  for (const p of content) {
+    if (p.type === 'image_url') {
+      const m = /^data:([^;]+);base64,(.*)$/s.exec(p.image_url.url)
+      out.push(m ? { type: 'image', mime: m[1], data: m[2] } : { type: 'image', uri: p.image_url.url })
+    } else if (p.type === 'file') out.push({ type: 'pdf', data: p.file.data })
+  }
+  return out
+}
+
+/** Picker questions (Decisions API shape) as the decision card's questions; GeminiDecider maps them back exactly. */
+function toCardQuestions(qs: Record<string, DecisionQuestion>): Record<string, Question> {
+  const out: Record<string, Question> = {}
+  for (const [k, q] of Object.entries(qs)) out[k] = q.type === 'noul' ? { type: 'yesno', text: q.instructions } : q.type === 'choice' ? { type: 'choice', text: q.instructions, options: q.criteria } : { type: 'score', text: q.instructions, levels: q.criteria }
+  return out
 }
 
 async function httpError(res: Response): Promise<Error> {

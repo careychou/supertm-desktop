@@ -175,6 +175,10 @@ pre, code { font-family: "SF Mono", Menlo, monospace; font-size: 12.5px; }
 .dots { display: inline-flex; gap: 3px; } .dots i { width: 4px; height: 4px; border-radius: 50%; background: #8c959f; animation: blink 1.2s infinite; }
 .dots i:nth-child(2) { animation-delay: .2s } .dots i:nth-child(3) { animation-delay: .4s }
 @keyframes blink { 0%, 80%, 100% { opacity: .2 } 40% { opacity: 1 } }
+.reasoning.decision.applied .reasoning-label { color: #9a6700; }
+.reasoning.decision.baseline .reasoning-label { color: #8c959f; }
+.decision-body { max-height: 420px; }
+.decision-body pre { max-height: 220px; overflow: auto; font-size: 12px; }
 .retry { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; padding: 4px 2px; }
 .err { color: var(--fail); background: #fff5f5; border: 1px solid #ffd8d8; border-radius: 8px; padding: 8px 12px; font-size: 13px; white-space: pre-wrap; }
 .working { color: var(--muted); display: flex; align-items: center; gap: 8px; font-size: 13px; }
@@ -581,6 +585,13 @@ button.danger { color: var(--fail); }
 .release-notes { font-size: 13px; padding: 4px 0 2px 14px; }
 .modal.settings { width: min(900px, 94vw); }
 .modal.settings .tabs button { white-space: nowrap; }
+.md audio.md-audio { display: block; width: min(420px, 100%); margin: 6px 0; }
+.tts-hint { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 4px 14px 2px; font-size: 12px; color: var(--muted, #666); }
+.tts-hint button { border: 1px solid var(--border, #ddd); background: transparent; border-radius: 999px; padding: 1px 8px; font-size: 12px; cursor: pointer; color: inherit; }
+.tts-hint button:hover { background: var(--hover, #f2f2f2); }
+.tts-hint code { font-size: 11px; }
+.decision-preview { flex-basis: 100%; font-size: 12px; color: var(--muted, #666); }
+.decision-preview.error { color: #b42318; }
 
 /* Excel: workbook chips, the paperclip menu, cell grids in tool rows and the approval card */
 .att-chip.xl { border-color: #b7dcc6; background: #e8f5ee; }
@@ -701,3 +712,5 @@ body.dialog-resizing, body.dialog-resizing * { user-select: none; }
 .mcp-edit { gap: 10px; background: #f6f8fa; }
 .mcp-edit .mcp-more { align-self: flex-start; }
 .mcp .link.danger { color: #cf222e; }
+.check-row { display: flex; align-items: center; gap: 8px; flex-direction: row !important; }
+.check-row input { width: auto; }

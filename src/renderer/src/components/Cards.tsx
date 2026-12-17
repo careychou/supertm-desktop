@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { decisionMarkdown } from '../../../shared/decision-view'
 import type { Item } from '../state'
 import { Markdown } from '../Markdown'
 import { ExcelResult } from './ExcelViews'
@@ -141,6 +142,24 @@ export function Reasoning({ text, live }: { text: string; live: boolean }) {
   )
 }
 
+/**
+ * A decision check, folded like the Thought block: "⚖️ Decision" and what happened. Opening it shows the questions,
+ * the answers and the exact input the decision model judged, so the user can see why the agent revised (or didn't).
+ */
+export function DecisionBlock({ it }: { it: Extract<Item, { t: 'decision' }> }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <div className={`reasoning decision ${it.outcome}`}>
+      <button className="reasoning-head" onClick={() => setOpen(!open)} title="Show what was sent to the decision model and what it answered">
+        <span className="chev">{open ? '▾' : '▸'}</span>
+        <span className="reasoning-label">⚖️ Decision</span>
+        {!open && <span className="reasoning-peek">{it.summary}</span>}
+      </button>
+      {open && <div className="reasoning-body decision-body"><div className="muted">{it.summary}</div><Markdown text={decisionMarkdown(it)} /></div>}
+    </div>
+  )
+}
+
 export function AgentCard({ it }: { it: Extract<Item, { t: 'agent' }> }) {
   const [open, setOpen] = useState(true)
   const running = it.status === 'running'
@@ -240,6 +259,7 @@ export function ItemList({ items, live, onFork }: { items: Item[]; live: boolean
           case 'error': return <div className="err">{it.text}</div>
           case 'retry': return <div className="retry" role="status"><span className="spinner" /> {it.text}</div>
           case 'compact': return <CompactMarker it={it} />
+          case 'decision': return <DecisionBlock it={it} />
         } })()
         return <div key={sg.i} className="item" data-turn={it.t === 'user' ? t : undefined}>{el}{forkBtn}</div>
       })}

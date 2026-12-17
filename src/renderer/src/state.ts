@@ -1,4 +1,5 @@
 import type { AgentEvent, AttachMeta } from '../../shared/api'
+import type { DecisionEventDetail } from '../../engine/types'
 
 export type Item =
   | { t: 'user'; text: string; attachments?: AttachMeta[]; /** When the prompt was sent (epoch ms); missing on chats from before this was kept. */ at?: number; /** `at` came from when the turn finished (recall index), not from the prompt. */ atApprox?: boolean }
@@ -9,6 +10,8 @@ export type Item =
   | { t: 'error'; text: string }
   /** A model call is being tried again; shown while it waits, removed once a reply, step or error arrives. */
   | { t: 'retry'; agentId: string; text: string }
+  /** A decision check (Settings → Decision checks), folded like a Thought block; opening it shows the request and answers. */
+  | { t: 'decision'; agentId: string; purpose: string; outcome: 'applied' | 'kept' | 'baseline'; decider: string; summary: string; ms: number; inputTokens?: number; error?: string; detail?: DecisionEventDetail }
   | { t: 'compact'; auto: boolean; model?: string; summarized: number; dropped: number; before: number; after: number; summary: string; keptTurns?: number[]; summarizedTurns?: number[]; droppedTurns?: number[] }
 
 type AgentItem = Extract<Item, { t: 'agent' }>
@@ -98,6 +101,14 @@ export function applyEvent(prev: Item[], e: AgentEvent): Item[] {
       }
       const a = findAgent(items, e.agentId)
       if (a) { a.status = e.status; a.finalText = e.finalText; a.waiting = false }
+      break
+    }
+    case 'decision': {
+      const { kind: _k, ...d } = e
+      const c = container(items, e.agentId)
+      const last = c[c.length - 1]
+      if (last?.t === 'assistant') last.closed = true
+      c.push({ t: 'decision', ...d })
       break
     }
     case 'error':

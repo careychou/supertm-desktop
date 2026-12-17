@@ -25,6 +25,8 @@ export type Delta =
   /** `model`: the model that actually served the call, when the provider reports it (Azure: deployment → model). */
   | { type: 'usage'; prompt: number; completion: number; cached?: number; cacheWrite?: number; model?: string }
   | { type: 'finish'; reason: string }
+  /** A decision-model request made while answering (the decision model picked in the composer); the loop reports it as a `decision` event. */
+  | { type: 'decision'; report: DecisionReport }
 
 export interface ToolSchema {
   type: 'function'
@@ -68,11 +70,23 @@ export type AgentEvent =
   | { kind: 'user_input'; agentId: string; qid: string }
   /** Queued prompts discarded because the run was stopped or failed. */
   | { kind: 'queue_cleared'; agentId: string; qids: string[] }
+  /**
+   * A decision check ran (Settings → Decision checks). `outcome`: `applied` = it changed what the agent did, `kept` = it agreed
+   * with the default, `baseline` = no usable answer, so the default ran. `detail` is the request and answers, shown when the user opens it.
+   */
+  | { kind: 'decision'; agentId: string; purpose: string; decider: string; outcome: 'applied' | 'kept' | 'baseline'; summary: string; ms: number; inputTokens?: number; error?: string; detail?: DecisionEventDetail }
 
 /** 'office': a change to a Word document or PowerPoint presentation; its `detail` is a JSON OfficePreview (shared/office).
  * 'excel': a change to a workbook; its `detail` is a JSON preview of the cells (shared/excel ExcelPreview). */
 export type PermissionKind = 'shell' | 'write' | 'url' | 'excel' | 'office' | 'mcp'
 export type PermissionDecision = 'allow' | 'allow_session' | 'deny'
+
+/** What a decision sent and got back (the decision module's DecisionDetail). */
+export interface DecisionEventDetail { input: string; inputCut?: number; questions: Record<string, { type: string; text: string; options?: Record<string, string>; levels?: string[] }>; answers?: Record<string, any>; threshold?: number }
+/** A decision as reported by a check (the `decision` event without kind and agentId). */
+export type DecisionReport = Omit<Extract<AgentEvent, { kind: 'decision' }>, 'kind' | 'agentId'>
+/** Optional check of a final answer before the loop accepts it. Returns a note that sends the model back for one more turn, or null to accept. */
+export type AnswerCheckHook = (c: { agentId: string; messages: Message[]; answer: string; attempt: number; signal: AbortSignal; report: (r: DecisionReport) => void }) => Promise<string | null>
 
 export interface Hooks {
   onEvent(e: AgentEvent): void

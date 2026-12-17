@@ -26,6 +26,8 @@ export const BRAND = {
   vertexProviderName: 'Google Vertex AI',
   /** Default model for memory compaction ('' = the chat's own model). */
   defaultCompactModel: '',
+  /** Decider for decision checks on a fresh install (checks themselves start off). '' = none. */
+  defaultDecisionModel: '',
   /** Prefill for a new Google Vertex AI provider (model lines: `<publisher>/<model> [@location] [describe]`). */
   vertexDefaults: { project: '', location: 'global', models: [] as string[], visionModel: '' },
   /** Built-in price table for the usage panel, used when no pricing.json is found. */

@@ -4,7 +4,7 @@ import type { AttachInput, ExcelStatus, ModelGroup, PreparedAttachment } from '.
 import { OFFICE_NAME, officeWhere, type OfficeApp, type OfficeStatus } from '../../../shared/office'
 import { BRAND } from '../../../shared/brand'
 import { useEscape } from '../hooks/useEscape'
-import { bareModel, isTtsId, TTS_VOICES } from '../../../shared/providers'
+import { bareModel, isDecisionId, isTtsId, previewDecision, TTS_VOICES } from '../../../shared/providers'
 
 type Chip = PreparedAttachment & { pending?: boolean }
 
@@ -42,6 +42,15 @@ const TTS_EXAMPLES: Array<[string, string, string]> = [
   ['Voice', 'voice: Puck — ', 'Pick the voice for this message'],
   ['Dialogue', 'voices: Carey=Puck, Pearl=Kore\nCarey: \nPearl: ', 'Two speakers: one Name: line each']
 ]
+/** Plain-word examples: any wording works; the app formats what it can't read and shows what it sent. */
+const DECISION_EXAMPLES: Array<[string, string, string]> = [
+  ['Check', 'Is the last answer supported by the tool results?', 'A yes/no question'],
+  ['Pick one', 'Which region grew most: Central, Houston or Dallas?', 'Options after a colon, or in [a | b | c]'],
+  ['Score', 'How complete is the answer, 1 to 5?', '1 to 5, (1-5), out of 10, or named levels (poor < fair < good)'],
+  ['Rank', 'Rank the regions by sales growth', 'List the items, or let the app take them from the chat'],
+  ['Claims', 'Check each claim in the last answer against the data', 'Plain words: split it into one question per claim'],
+  ['Own text', 'Is this claim supported?\n---\n', 'Text below a --- line is judged instead of the chat']
+]
 const fileName = (p: string) => p.split('/').pop() ?? p
 const memLabel = (m: Memory) => [m.notes.trim() && 'Notes', m.files.length === 1 ? fileName(m.files[0]) : m.files.length > 1 && `${m.files.length} files`].filter(Boolean).join(' · ')
 const memSummary = (m: Memory) => [m.notes.trim() && `Notes: ${m.notes.trim().slice(0, 120)}${m.notes.trim().length > 120 ? '…' : ''}`, ...m.files.map((f) => `📄 ${fileName(f)}`)].filter(Boolean).join('\n')
@@ -52,6 +61,8 @@ const folderName = (p: string) => p.split('/').filter(Boolean).pop() ?? p
 export function Composer(p: Props) {
   const [text, setText] = useState('')
   const tts = isTtsId(bareModel(p.model))
+  const decision = !tts && isDecisionId(bareModel(p.model))
+  const preview = decision && text.trim() ? previewDecision(text) : null
   const ta = useRef<HTMLTextAreaElement>(null)
   useEffect(() => { if (p.autoFocus) ta.current?.focus() }, [p.autoFocus])
   useEffect(() => {
@@ -212,7 +223,7 @@ export function Composer(p: Props) {
         <textarea
           ref={ta}
           rows={1}
-          placeholder={p.busy ? 'Queue a follow-up: it joins at the agent\'s next step (Enter)' : tts ? 'Type text to read aloud…' : 'Ask anything, or describe a task…'}
+          placeholder={p.busy ? 'Queue a follow-up: it joins at the agent\'s next step (Enter)' : tts ? 'Type text to read aloud…' : decision ? 'Ask questions about this chat, one per line, in your own words…' : 'Ask anything, or describe a task…'}
           value={text}
           onChange={(e) => setText(e.target.value)}
           onPaste={(e) => {
@@ -232,6 +243,19 @@ export function Composer(p: Props) {
               </button>
             ))}
             <span className="muted">Voices: {TTS_VOICES.slice(0, 6).join(', ')}…</span>
+          </div>
+        )}
+        {decision && (
+          <div className="tts-hint decision-hint">
+            <span>⚖️ Asks about this chat. Write in your own words; plain lines are turned into questions and shows what it sent.</span>
+            {DECISION_EXAMPLES.map(([label, tpl, tip]) => (
+              <button key={label} title={`${tip}. Click to insert:\n${tpl}`} onClick={() => { setText(text.trim() ? `${text.replace(/\n*$/, '')}\n${tpl}` : tpl); ta.current?.focus() }}>
+                {label}
+              </button>
+            ))}
+            {preview && (preview.ok
+              ? <div className="decision-preview">Read as: {preview.lines.join(' · ')}{preview.freeform ? ` (${preview.freeform} in plain words: a helper model formats ${preview.freeform === 1 ? 'it' : 'them'} before sending)` : ''}</div>
+              : <div className="decision-preview error">{preview.error}</div>)}
           </div>
         )}
         <div className="composer-bar">

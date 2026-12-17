@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { AppInfo, ExcelStatus, ModelGroup, RegistryInfo, Settings } from '../../../shared/api'
 import { OFFICE_NAME, type OfficeApp, type OfficeStatus } from '../../../shared/office'
-import { bareModel } from '../../../shared/providers'
+import { bareModel, isDecisionId, isTtsId } from '../../../shared/providers'
 import { BRAND } from '../../../shared/brand'
 import { ProvidersTab } from './ProvidersTab'
 import { SyncTab } from './SyncTab'
@@ -10,7 +10,7 @@ import { Dialog } from './Dialog'
 import { Lbl } from './Info'
 import { McpTab } from './McpTab'
 
-type Tab = 'providers' | 'general' | 'office' | 'mcp' | 'compaction' | 'skills' | 'sync' | 'about'
+type Tab = 'providers' | 'general' | 'office' | 'mcp' | 'compaction' | 'decision' | 'skills' | 'sync' | 'about'
 
 export function SettingsModal({ cwd, folders, onClose, initialTab }: { cwd: string; folders: string[]; onClose(): void; initialTab?: Tab }) {
   const [s, setS] = useState<Settings | null>(null)
@@ -29,7 +29,7 @@ export function SettingsModal({ cwd, folders, onClose, initialTab }: { cwd: stri
     setGroups(r.groups ?? [])
     setHealth(r.error ? `✗ ${r.error}` : `✓ ${r.models.length} models from ${r.groups.filter((g) => !g.error).length} provider(s)`)
   }
-  const tabs: Array<[Tab, string]> = [['providers', 'Model providers'], ['general', 'General'], ['office', 'MS Office'], ['mcp', 'MCP servers'], ['compaction', 'Memory compaction'], ['skills', 'Skills & agents'], ['sync', 'Sync sessions'], ['about', 'About']]
+  const tabs: Array<[Tab, string]> = [['providers', 'Model providers'], ['general', 'General'], ['office', 'MS Office'], ['mcp', 'MCP servers'], ['compaction', 'Memory compaction'], ['decision', 'Decision checks'], ['skills', 'Skills & agents'], ['sync', 'Sync sessions'], ['about', 'About']]
   const compactKnown = !s.compactModel || groups.some((g) => g.models.includes(s.compactModel))
   return (
     <Dialog id="settings" className="settings" onClose={onClose} head={
@@ -146,6 +146,7 @@ export function SettingsModal({ cwd, folders, onClose, initialTab }: { cwd: stri
             <div className="muted small">Rule: compact when the chat is over the threshold <b>and</b> at least the minimum saving would be summarized <b>and</b> (it has been idle for the wait time <b>or</b> it is over the hard limit).</div>
           </div>
         )}
+        {tab === 'decision' && <DecisionTab s={s} setS={setS} groups={groups} />}
         {tab === 'skills' && (
           <SkillsTab cwd={cwd} folders={folders} />
         )}
@@ -325,6 +326,45 @@ function SkillsTab({ cwd, folders }: { cwd: string; folders: string[] }) {
           {cur.warnings.length ? <><h4>Warnings</h4><ul>{cur.warnings.map((w) => <li key={w} className="muted">{w}</li>)}</ul></> : null}
         </>}
       </div>
+    </div>
+  )
+}
+
+
+const DECISION_STEPS: Array<{ id: string; label: string; tip: string; ex: string }> = [
+  { id: 'answer_check', label: 'Answer check',
+    tip: 'Before the app accepts the agent\'s final answer, the decider is asked two questions: is every number, name and claim supported by the tool results, and does it answer your last message? A confident "no" sends the agent back once to fix it. Runs only when the turn used tools and the answer is longer than a line.',
+    ex: 'The query result shows Houston down 2%, the answer says "Houston up 3%": the agent is asked to re-check and corrects it before you see the final reply.' },
+  { id: 'recall_hints', label: 'Recall hint filter',
+    tip: 'Recall hints are found by keyword. With this on, the decider is asked which of the matching earlier turns would actually help with your new prompt, and only those are attached. Needs Recall hints on (Memory compaction tab).',
+    ex: 'You ask about the uploader retry limit: the turn where 7 retries was decided is attached, a joke that mentioned "retry" is left out.' }
+]
+
+/** Settings → Decision checks: one decider and a switch per check. With no decider every check is skipped. */
+function DecisionTab({ s, setS, groups }: { s: Settings; setS: (s: Settings) => void; groups: ModelGroup[] }) {
+  const steps = s.decisionSteps ?? []
+  const known = !s.decisionModel || groups.some((g) => g.models.includes(s.decisionModel))
+  const toggle = (id: string, on: boolean) => setS({ ...s, decisionSteps: on ? [...new Set([...steps, id])] : steps.filter((x) => x !== id) })
+  return (
+    <div className="form">
+      <div className="muted small">Decision checks ask closed questions (yes/no) at a few points where the agent would otherwise guess. Every check is optional: with no decider, a check turned off, an error, a slow answer or an unsure answer, the app does exactly what it does without the check. Each check shows up in the chat as a folded <b>⚖️ Decision</b> line; open it to see the questions, the answers and the text that was judged.</div>
+      <label><Lbl text="Decider" tip="The model that answers the checks. A Gemini decision model returns calibrated probabilities in a few hundred milliseconds for a fraction of a cent. Any other chat model works too: it is asked to answer in JSON, is slower, and its confidence is its own guess, so it must be 90% sure (instead of 80%) before a check acts." ex="google/gemini-decision-2: about 250 input tokens and 300 ms for an answer check." />
+        <select value={s.decisionModel ?? ''} onChange={(e) => setS({ ...s, decisionModel: e.target.value })}>
+          <option value="">None — checks are skipped</option>
+          {!known && <option value={s.decisionModel}>{s.decisionModel} (not listed)</option>}
+          {groups.map((g) => (
+            <optgroup key={g.provider} label={g.name}>{g.models.filter((m) => !isTtsId(bareModel(m))).map((m) => <option key={m} value={m}>{bareModel(m)}{isDecisionId(bareModel(m)) ? ' (decision model)' : ''}</option>)}</optgroup>
+          ))}
+        </select>
+      </label>
+      <div className="sub-h">Checks (all off until you turn them on)</div>
+      {DECISION_STEPS.map((d) => (
+        <label key={d.id} className="check-row"><input type="checkbox" checked={steps.includes(d.id)} onChange={(e) => toggle(d.id, e.target.checked)} /> <Lbl text={d.label} tip={d.tip} ex={d.ex} /></label>
+      ))}
+      <label><Lbl text="Wait at most (ms)" tip="Longest wait for one decision. Past it the agent carries on as if the check were off, so a slow or unreachable decider never holds up a chat." ex="At 4000, a decider that hasn't answered in 4 seconds is skipped for that turn." />
+        <input type="number" min={500} max={30000} step={500} value={s.decisionTimeoutMs ?? 4000} onChange={(e) => setS({ ...s, decisionTimeoutMs: Number(e.target.value) })} />
+      </label>
+      <div className="muted small">The decider judges only the text it is sent (your prompt, the tool calls and results, and the answer; never the system prompt). It can catch a claim the tool results don't support, but it can't tell whether something is true in the world. The Gemini Decisions API is in Preview: turning on a check sends that chat text to it.</div>
     </div>
   )
 }

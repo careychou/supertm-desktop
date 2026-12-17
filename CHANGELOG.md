@@ -1,5 +1,20 @@
 # Release notes
 
+## 1.4.14
+
+### Decision model: ask a chat yes/no, pick-one, score and rank questions
+- **Add `google/gemini-decision-2` to a Google Vertex AI provider, pick it in the model picker and type questions about the chat, one per line, in your own words.** The app sends them with the conversation so far, including tool results, to Google's Decisions API and replies with a table: the answer, the confidence and the probability of each option. Below 80% confidence an answer is marked *unsure*
+- Formats are read as typed when you use them: `[a | b | c]` to pick one, `1 to 5` or `(poor < fair < good)` to score, `Rank a, b and c by …` to rank; text below a `---` line is judged instead of the chat. Plain-word lines are turned into questions by a helper model (the provider's vision model), and **Request sent** under each table shows exactly what was asked
+- The model only judges the text it is given; the Decisions API is in Preview with no data-residency commitment
+
+### Decision checks: a decision model checks the agent, and every request can be inspected
+- **Settings → Decision checks** (new tab). Pick a **Decider** (a Gemini decision model, any chat model, or None, the default) and turn on the checks you want. Every check is off until you turn it on
+- **Answer check.** Before the agent's final answer is accepted, the decider is asked whether its numbers, names and claims are supported by the tool results and whether it answers your last message. A confident "no" sends the agent back once to fix it
+- **Recall hint filter.** Recall hints are found by keyword; with the filter on, the decider keeps only earlier turns that would actually help
+- **Never in the way.** No decider, a check turned off, an error, no answer within the time limit (4 s by default) or an unsure answer: the app does exactly what it does without the check
+- **Inspect every request, like a Thought block.** Each check, and each decision-model turn you ask yourself, shows as a folded **⚖️ Decision** line. Open it to see the questions, each answer with its confidence, and the exact text judged. Decision lines are saved with the chat
+- Check usage is recorded in AI usage under `decision`. Details: `doc/decision-checks.md`
+
 ## 1.4.13
 
 ### Sub-agents waiting for a place say "Waiting in queue…"

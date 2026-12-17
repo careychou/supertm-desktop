@@ -308,6 +308,15 @@ Compaction folds older turns into a summary so long chats stay fast and cheap.
 
 How it works: [context-memory.md](context-memory.md) (recall, recall hints, cross-chat recall and compaction).
 
+### Let a decision model check the agent
+
+**Settings → Decision checks** turns on optional checks run by a decider: a Gemini decision model such as `google/gemini-decision-2` (add the model line to your Google Vertex AI provider first), or any chat model:
+
+- **Answer check:** before you see the final answer, the decision model checks that its numbers and claims match what the tools returned and that it answers your question. If not, the agent fixes it once.
+- **Recall hint filter:** only earlier turns that would actually help are attached as hints.
+
+Each check shows as a folded **⚖️ Decision** line in the chat. Click it to see what was asked, what came back and the exact text that was judged, the same way you open a *Thought* block. With the decider set to None, or a check turned off, nothing changes. How it works: [decision-checks.md](decision-checks.md).
+
 ## 6. See what you spend: AI usage
 
 ![AI usage panel](images/tutorial/06-ai-usage.png)

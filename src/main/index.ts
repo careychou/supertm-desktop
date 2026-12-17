@@ -9,7 +9,7 @@ import { loadSettings, saveSettings, setSettingsDir, type Settings } from './set
 import { resolveDataHome, migrateDataHome } from './datahome'
 import { ProviderRouter } from '../engine/adapter/router'
 import { MEDIA_SCHEME } from '../engine/adapter/vertex'
-import { orphanToPrimary, rehomeModel, type ProviderEntry } from '../shared/providers'
+import { bareModel, isDecisionId, isTtsId, orphanToPrimary, rehomeModel, type ProviderEntry } from '../shared/providers'
 import { COMPACT_ID, Session } from '../engine/engine'
 import { setToolLimits } from '../engine/limits'
 import { loadRegistry } from '../engine/registry/registry'
@@ -33,7 +33,8 @@ import { registerOffice } from './office'
 import { registerMcp } from './mcp'
 import { installExtraTrust } from './mcp/trust'
 import { existingPaths, linkAction, resolveLocal } from './filelinks'
-import { formatHints, pickHints, recallTool, RECALL_PROMPT, type RecallHit, type RecallScope } from '../engine/recall'
+import { coverage, formatHints, pickHints, recallTool, RECALL_PROMPT, type RecallHit, type RecallScope } from '../engine/recall'
+import { Decisions, answerCheck, deciderFromModel, judgedHintHits, recallHintJudge, type Decider } from '../engine/decision'
 import { autoCompactDecision, estimateTokens, keepLastPlan, splitHistoryTurns, type CompactPlan } from '../engine/compact'
 
 // GUI apps launched from Finder get a minimal PATH; give shell tools a usable one.
@@ -70,6 +71,17 @@ const router = (providers: ProviderEntry[] = settings.providers) => new Provider
 /** Delegates to a router rebuilt whenever the providers change, so open chats pick up Settings edits. */
 let currentRouter: ProviderRouter | null = null
 const adapter = () => ({ stream: (req: any, signal: AbortSignal) => (currentRouter ??= router()).stream(req, signal) })
+/**
+ * Decision checks (Settings → Decision checks). The decider is re-read on every ask, so a settings change applies at once.
+ * No decider, a check that is off, a failure, a timeout or an unsure answer all mean: do what the app does without the check.
+ */
+const decisions = new Decisions({
+  decider: (): Decider | null => deciderFromModel({ model: settings.decisionModel ?? '', adapter: adapter(), gemini: (m) => (currentRouter ??= router()).decider(m) }),
+  enabled: (purpose) => (settings.decisionSteps ?? []).includes(purpose),
+  timeoutMs: () => settings.decisionTimeoutMs || 4000
+})
+/** Usage of decision checks goes to the ledger under this agent id. */
+const DECISION_ID = 'decision'
 /** Last main/sub-agent model call per chat: the provider's prompt cache is warm for a few minutes after it. */
 const lastCall = new Map<string, number>()
 const prepare = (inputs: AttachInput[]) => Promise.all(inputs.map(async (i) => { const p = await prepareAttachment(i, settings, path.join(dataHome, 'attachments')); return excel ? excel.svc.decorate(p, i.path) : p }))
@@ -84,9 +96,14 @@ function getLive(id: string): Session {
     maxConcurrency: settings.maxConcurrency, maxTurnsMain: settings.maxTurnsMain, maxTurnsSub: settings.maxTurnsSub, maxOutputTokens: settings.maxOutputTokens, reasoning: effortOf(row), memory: parseMemory(row.memories), folderMemory: folderMemoryOf(row.cwd),
     autoApprove: modeOf(row) === 'autopilot', stateDir: stateDirOf(id), loadImage: (p) => loadToolImage(p, settings), compactModel: () => settings.compactModel,
     extraTools: [recallTool((q, scope, limit, chat) => recallSearch(id, q, scope, limit, 0, chat)), ...(plugins?.tools ?? []), ...(excel?.tools() ?? []), ...(office?.tools() ?? [])], dynamicTools: (agentTools) => mcp?.hub.tools(row.cwd, agentTools) ?? [], recall: true,
+    checkAnswer: answerCheck(decisions),
     extraPrompt: [RECALL_PROMPT, excel?.prompt(), office?.prompt()].filter(Boolean).join('\n\n') || undefined,
     hooks: {
       onEvent: (event) => {
+        if (event.kind === 'decision' && event.inputTokens && event.purpose !== 'ask') {
+          try { store.addUsage({ ts: Date.now(), session_id: id, agent_id: DECISION_ID, model: event.decider, prompt: event.inputTokens, cached: 0, cache_write: 0, completion: 0 }) } catch { /* best-effort */ }
+          push({ type: 'usage' })
+        }
         if (event.kind === 'usage') {
           if (event.agentId !== COMPACT_ID) lastCall.set(id, Date.now())
           try { store.addUsage({ ts: Date.now(), session_id: id, agent_id: event.agentId, model: event.model ?? row.model, prompt: event.prompt, cached: event.cached ?? 0, cache_write: event.cacheWrite ?? 0, completion: event.completion }) } catch { /* ledger is best-effort */ }
@@ -147,10 +164,26 @@ function recallSearch(id: string, query: string, scope: RecallScope, limit: numb
 }
 /** Turns the model has just seen are never hinted. */
 const HINT_SKIP_RECENT = 20
-/** Recall hints for a new prompt ('' when the setting is off or nothing matches well enough). */
-function recallHints(id: string, prompt?: string): string {
+/**
+ * Recall hints for a new prompt ('' when the setting is off or nothing matches well enough). With the Recall hint
+ * filter on, keyword matches are judged by the decider first; its decision is shown in the chat like any other.
+ */
+async function recallHints(id: string, prompt?: string): Promise<string> {
   if (!settings.recallHints || !prompt?.trim()) return ''
-  try { return formatHints(pickHints(prompt, recallSearch(id, prompt, 'folder', 12, HINT_SKIP_RECENT) as RecallHit[])) } catch { return '' }
+  // a decision or text-to-speech turn doesn't read hints (they are stripped), so don't search or judge for it
+  const model = bareModel(store.getSession(id)?.model ?? '')
+  if (isDecisionId(model) || isTtsId(model)) return ''
+  try {
+    const found = recallSearch(id, prompt, 'folder', 12, HINT_SKIP_RECENT)
+    if (typeof found === 'string') return ''
+    const report = (r: Parameters<NonNullable<Parameters<typeof recallHintJudge>[1]>>[0]) => {
+      const event = { kind: 'decision' as const, agentId: 'main', ...r }
+      push({ type: 'agent', sessionId: id, event })
+      if (r.inputTokens) { try { store.addUsage({ ts: Date.now(), session_id: id, agent_id: DECISION_ID, model: r.decider, prompt: r.inputTokens, cached: 0, cache_write: 0, completion: 0 }) } catch { /* best-effort */ } }
+    }
+    const judge = decisions.available('recall_hints') ? recallHintJudge(decisions, report) : undefined
+    return formatHints(await judgedHintHits(prompt, found, pickHints, (p, h) => coverage(p, h).matched >= 1, judge))
+  } catch { return '' }
 }
 const indexTurns = (id: string, msgs?: Message[]) => { try { store.indexSession(id, msgs) } catch { /* the index is best-effort */ } }
 /** Indexes chats that have no recall rows yet (older chats, imports), a few at a time so startup is not held up. */
@@ -198,7 +231,7 @@ async function run(id: string, s: Session, prompt?: string, atts: Attachment[] =
         catch (e: any) { push({ type: 'agent', sessionId: id, event: { kind: 'error', agentId: 'main', message: `Auto-compact failed: ${e.message}` } }) }
       }
     }
-    await s.send(prompt, atts, qid, recallHints(id, prompt))
+    await s.send(prompt, atts, qid, await recallHints(id, prompt))
   } finally {
     store.saveMessages(id, s.messages.slice(1))
     indexTurns(id, s.messages.slice(1))
@@ -414,7 +447,7 @@ function registerIpc() {
       // chats of a removed provider move to the same model name on the primary
       const re = (m: string) => orphanToPrimary(rehomeModel(m, oldHome, newHome), ids)
       store.remapModels(re)
-      s = { ...s, defaultModel: re(s.defaultModel), compactModel: re(s.compactModel) }
+      s = { ...s, defaultModel: re(s.defaultModel), compactModel: re(s.compactModel), decisionModel: s.decisionModel ? re(s.decisionModel) : s.decisionModel }
       for (const [id, sess] of live) { const m = store.getSession(id)?.model; if (m) sess.setModel(m) }
     }
     s = { ...s, skippedVersion: settings.skippedVersion }

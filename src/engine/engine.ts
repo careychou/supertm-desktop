@@ -1,5 +1,5 @@
 import { servedModel } from '../shared/providers'
-import type { Hooks, Message, ModelAdapter } from './types'
+import type { AnswerCheckHook, Hooks, Message, ModelAdapter } from './types'
 import { buildUserContent, type Attachment } from './content'
 import { loadRegistry, type Registry } from './registry/registry'
 import { AgentManager } from './manager'
@@ -45,6 +45,8 @@ export interface SessionOptions {
   dynamicTools?: (agentTools?: string[]) => ToolDef[]
   /** Extra guidance appended to the main agent's system prompt. */
   extraPrompt?: string
+  /** Optional final-answer check for the main agent (decision module answerCheck). Absent = answers are accepted as they are. */
+  checkAnswer?: AnswerCheckHook
   /** True when the host provides a recall tool: compaction then notes that removed turns can be searched. */
   recall?: boolean
 }
@@ -128,7 +130,7 @@ export class Session {
           tools: [...selectTools(undefined, 0), ...(this.o.extraTools ?? []), ...(this.o.dynamicTools?.() ?? [])], signal: controller.signal, maxTurns: () => this.o.maxTurnsMain ?? 50, maxTokens: () => this.o.maxOutputTokens ?? 0, reasoning: this.o.reasoning ?? 'medium',
           ctx: { cwd: this.o.cwd, depth: 0, hooks: this.o.hooks, gate: this.manager.gate, registry: this.registry, agents: this.manager, shells: this.shells, stateDir: this.o.stateDir, loadImage: this.o.loadImage },
           drainNotifications: () => this.manager.drain(MAIN_ID),
-          drainInput: () => this.drainQueue(), retryDelaysMs: this.o.retryDelaysMs
+          drainInput: () => this.drainQueue(), retryDelaysMs: this.o.retryDelaysMs, checkAnswer: this.o.checkAnswer
         }, this.messages)
       } while (this.queue.length)
     } catch (e: any) {

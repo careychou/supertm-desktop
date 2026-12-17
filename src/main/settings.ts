@@ -28,6 +28,15 @@ export interface Settings extends AttachLimits, ToolLimits {
   recallHints: boolean
   /** Model used to summarize and cluster turns ('' = the chat's own model). */
   compactModel: string
+  /**
+   * Decider for the decision checks: a Gemini decision model (`google/gemini-decision-2`), any chat model (asked for JSON),
+   * or '' for none. With none, every check keeps its default behavior.
+   */
+  decisionModel: string
+  /** Decision checks that are on (`answer_check`, `recall_hints`). Every check is off until turned on. */
+  decisionSteps: string[]
+  /** Longest wait for one decision, in ms; past it the agent carries on as if there were no check. */
+  decisionTimeoutMs: number
   /** Auto mode: wait until the chat has been idle this long (prompt cache expired) before compacting; 0 = compact as soon as over the threshold. */
   compactIdleMinutes: number
   /** Auto mode: compact regardless of idle time above this many tokens. */
@@ -82,7 +91,7 @@ export function loadSettings(): Settings {
   const first: ProviderEntry = v.project
     ? { id: 'default', name: BRAND.vertexProviderName, kind: 'vertex', baseUrl: '', apiKey: '', project: v.project, location: v.location, credentialsPath: '', models: [...v.models], visionModel: v.visionModel, cacheTtl: '5m' }
     : { id: 'default', name: BRAND.defaultProviderName, kind: 'openai', baseUrl: d.baseUrl, apiKey: d.apiKey }
-  const defaults: Settings = { providers: [first], defaultModel: 'anthropic/claude-sonnet-5', defaultCwd: os.homedir(), maxConcurrency: 20, maxTurnsMain: 500, maxTurnsSub: 500, maxOutputTokens: 0, ...DEFAULT_TOOL_LIMITS, reasoning: 'medium', defaultMode: 'autopilot', autoCompact: 'suggest', compactThreshold: 80000, compactKeepRecent: 2, recallHints: true, compactModel: BRAND.defaultCompactModel, compactIdleMinutes: 5, compactHardLimit: 120000, compactMinGain: 20000, ...DEFAULT_LIMITS, requestMaxMB: 20, imageTurns: 4, pricingPath: '', dailyBudget: 0, excelEnabled: true, excelConfirm: 'ask', excelBackup: true, officeEnabled: true, officeConfirm: 'ask', officeTrack: false, officeBackup: true, mcpEnabled: true, checkUpdatesOnLaunch: true, hidePinnedInFolders: true, skippedVersion: '', extraCaFile: BRAND.extraCaFile }
+  const defaults: Settings = { providers: [first], defaultModel: 'anthropic/claude-sonnet-5', defaultCwd: os.homedir(), maxConcurrency: 20, maxTurnsMain: 500, maxTurnsSub: 500, maxOutputTokens: 0, ...DEFAULT_TOOL_LIMITS, reasoning: 'medium', defaultMode: 'autopilot', autoCompact: 'suggest', compactThreshold: 80000, compactKeepRecent: 2, recallHints: true, compactModel: BRAND.defaultCompactModel, decisionModel: BRAND.defaultDecisionModel, decisionSteps: [], decisionTimeoutMs: 4000, compactIdleMinutes: 5, compactHardLimit: 120000, compactMinGain: 20000, ...DEFAULT_LIMITS, requestMaxMB: 20, imageTurns: 4, pricingPath: '', dailyBudget: 0, excelEnabled: true, excelConfirm: 'ask', excelBackup: true, officeEnabled: true, officeConfirm: 'ask', officeTrack: false, officeBackup: true, mcpEnabled: true, checkUpdatesOnLaunch: true, hidePinnedInFolders: true, skippedVersion: '', extraCaFile: BRAND.extraCaFile }
   try {
     const raw = JSON.parse(fs.readFileSync(file(), 'utf8'))
     const open = (enc?: string): string | undefined => {

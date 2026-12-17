@@ -40,6 +40,8 @@ export interface VertexModel {
   id: string; location: string; vision: true | 'describe'
   /** Text-to-speech model: the chat's last prompt is read aloud and the reply is an audio file. */
   tts?: { voice: string }
+  /** Decision model (Gemini Decisions API): the prompt's questions are scored against the conversation; the reply is a table of probabilities. */
+  decision?: true
 }
 
 export const DEFAULT_TTS_VOICE = 'Kore'
@@ -107,10 +109,253 @@ function planVoice(text: string, defaultVoice: string): SpeechPlan {
 /** Model ids that are text-to-speech by name (`gemini-3.8-flash-tts`, `gemini-3.1-flash-tts-preview`). */
 export const isTtsId = (id: string) => /-tts(-preview)?$/i.test(id)
 
+/** Model ids that are decision models by name (`gemini-decision-2`, `gemini-decision-2-preview`). */
+export const isDecisionId = (id: string) => /(^|\/)gemini-decision-\d[\w.-]*$/i.test(id)
+
+/** One question for the Gemini Decisions API (`noul` = yes/no, `choice` = one of several, `score` = ordered rubric levels). */
+export type DecisionQuestion =
+  | { type: 'noul'; instructions: string }
+  | { type: 'choice'; instructions: string; criteria: Record<string, string> }
+  | { type: 'score'; instructions: string; criteria: string[] }
+
+/**
+ * One thing the user asked, as the app understood it. `rank` is several score questions (one per item, same
+ * rubric) shown as one ordered answer. `freeform` is a line the app could not read as a format; a helper model
+ * turns it into one or more of the others before anything is sent.
+ */
+export type DecisionAsk =
+  | { kind: 'noul'; text: string; source?: AskSource }
+  | { kind: 'choice'; text: string; options: Record<string, string>; source?: AskSource }
+  | { kind: 'score'; text: string; levels: string[]; source?: AskSource }
+  | { kind: 'rank'; text: string; items: string[]; source?: AskSource }
+  | { kind: 'freeform'; text: string }
+
+/** `typed`: read from the user's own format; `formatted`: written by the helper model from plain words. */
+export type AskSource = 'typed' | 'formatted'
+
+export interface DecisionPlan {
+  asks: DecisionAsk[]
+  /** Text typed after a `---` line: judged instead of the conversation. */
+  input?: string
+}
+
+/** Most questions one request may carry. */
+export const MAX_DECISION_QUESTIONS = 1000
+/** Levels used when a rank or score question gives none. */
+export const RANK_LEVELS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10']
+
+const AUX = /^(is|are|am|was|were|does|do|did|can|could|should|would|will|has|have|had|may|might|must|shall)\b/i
+const GUIDE = /^(\(|consider|note|use|focus|based|given|assume|only|ignore|treat|count|e\.g\.|for example|i\.e\.|hint|context)/i
+const cleanId = (s: string) => s.trim().replace(/[\u0000-\u001f]/g, '').replace(/^["'“”]|["'“”.]$/g, '').trim()
+
+function optionsOf(list: string[]): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const o of list) {
+    const m = /^([^:=]{1,60}?)\s*[:=]\s*(.+)$/.exec(o)
+    const id = cleanId(m ? m[1] : o)
+    if (id && !(id in out)) out[id] = m ? m[2].trim() : ''
+  }
+  return out
+}
+/** `a, b, or c` / `a / b / c` / `a | b | c` → items. */
+const splitList = (s: string) => s.split(/\s*\|\s*|\s*\/\s*|\s*,\s*(?:or\s+|and\s+)?|\s+or\s+|\s+and\s+/i).map(cleanId).filter(Boolean)
+const range = (lo: number, hi: number) => Array.from({ length: hi - lo + 1 }, (_, i) => String(lo + i))
+
+/**
+ * Reads one line the user typed. Returns null for a line the app can't read as a format (it becomes `freeform`).
+ * Formats it understands, all optional (plain words go to the helper model instead):
+ * - yes/no: a question starting with is/are/does/did/can/should/… and ending in `?`;
+ * - pick one: `[a | b | c]`, `[a, b, c]`, or `…: a, b or c?`;
+ * - score: `(1-5)`, `1 to 10`, `on a scale of 1-10`, `out of 5`, or named levels `(poor < fair < good)`;
+ * - rank: `Rank a, b, c by …` or `Rank [a | b | c] by …`.
+ */
+export function readAsk(line: string): Exclude<DecisionAsk, { kind: 'freeform' }> | null {
+  const l = line.trim()
+  const src = { source: 'typed' as const }
+  // rank
+  let m = /^(?:rank|order|sort)\s+\[([^\]]+)\]\s*(?:by|on|for|according to)?\s*(.*?)\??$/i.exec(l)
+    ?? /^(?:rank|order|sort)\s+(?:these\s*:?\s*)?(.+?,.+?)\s+(?:by|on|according to)\s+(.+?)\??$/i.exec(l)
+  if (m) {
+    const items = splitList(m[1])
+    if (items.length >= 2) return { kind: 'rank', text: m[2]?.trim() || 'overall', items: [...new Set(items)], ...src }
+  }
+  // pick one in brackets
+  m = /^(.*?)\s*\[([^\]]*[|,][^\]]*)\]\s*\??\s*$/.exec(l)
+  if (m) {
+    const options = optionsOf(m[2].includes('|') ? m[2].split('|') : m[2].split(','))
+    if (Object.keys(options).length < 2) throw new Error(`"${l}" needs at least two options, like [a | b]`)
+    if (Object.keys(options).length > 255) throw new Error(`"${l}" has more than 255 options`)
+    return { kind: 'choice', text: m[1].replace(/[:\s]+$/, '') || 'Which option fits best?', options, ...src }
+  }
+  // named levels
+  m = /^(.*?)\s*\(([^()]*<[^()]*)\)\s*\??\s*$/.exec(l)
+  if (m) {
+    const levels = m[2].split('<').map((s) => s.trim()).filter(Boolean)
+    if (levels.length < 2) throw new Error(`"${l}" needs at least two levels, like (low < high)`)
+    return { kind: 'score', text: m[1].replace(/[:\s]+$/, ''), levels, ...src }
+  }
+  // numeric scales
+  m = /^(.*?)\s*(?:\(\s*|\b(?:on\s+)?(?:a\s+)?scale\s+(?:of\s+|from\s+)?)?(?<![\d.])(\d{1,3})\s*(?:-|–|to)\s*(\d{1,3})\s*\)?\s*\??\s*$/i.exec(l)
+  const out = /^(.*?)\s*\(?\s*out of\s*(\d{1,3})\s*\)?\s*\??\s*$/i.exec(l)
+  if (m && Number(m[3]) > Number(m[2]) && /\D/.test(m[1])) {
+    const [lo, hi] = [Number(m[2]), Number(m[3])]
+    if (hi - lo + 1 > 255) throw new Error(`"${l}" has more than 255 levels`)
+    return { kind: 'score', text: `${m[1].replace(/[,:\s]+$/, '')} Score from ${lo} (lowest) to ${hi} (highest).`, levels: range(lo, hi), ...src }
+  }
+  if (out && Number(out[2]) >= 2 && Number(out[2]) <= 255) {
+    const hi = Number(out[2])
+    return { kind: 'score', text: `${out[1].replace(/[,:\s]+$/, '')} Score from 1 (lowest) to ${hi} (highest).`, levels: range(1, hi), ...src }
+  }
+  // `Which region grew most: Central, Houston or Dallas?`
+  m = /^((?:which|what|who)\b[^:]*?):\s*(.+?)\?\s*$/i.exec(l)
+  if (m) {
+    const options = optionsOf(splitList(m[2]))
+    if (Object.keys(options).length >= 2) return { kind: 'choice', text: m[1], options, ...src }
+  }
+  // `Is X a, b or c?` stays yes/no only when there is no list; a plain auxiliary question is yes/no
+  // a plain question starting with is/does/did/can/should/… is yes/no, with or without the question mark
+  // `Is the tone neutral or promotional?` asks to pick, not yes/no: leave it to the helper model
+  if (AUX.test(l) && !/\bor\b/i.test(l) && !/^(how|what|which|why|who)\b/i.test(l)) return { kind: 'noul', text: /\?\s*$/.test(l) ? l : `${l.replace(/[.!\s]+$/, '')}?`, ...src }
+  return null
+}
+
+/**
+ * Reads decision questions from a prompt, one per line (`-`, `*`, `1.` bullets are dropped). Lines in a format
+ * the app knows (see readAsk) are used as typed; other lines become `freeform` and are formatted by a helper model.
+ * A line that starts like a note (`consider …`, `use …`, `(…)`) adds guidance to the question before it.
+ * A line that is exactly `---` ends the questions: the text below it is what gets judged; without it, the conversation is.
+ */
+export function planDecision(prompt: string): DecisionPlan {
+  const lines = prompt.replace(/\r/g, '').split('\n')
+  const cut = lines.findIndex((l) => /^\s*-{3,}\s*$/.test(l))
+  const head = cut >= 0 ? lines.slice(0, cut) : lines
+  const input = cut >= 0 ? lines.slice(cut + 1).join('\n').trim() : undefined
+  const asks: DecisionAsk[] = []
+  for (const raw of head) {
+    const l = raw.replace(/^\s*(?:[-*•]|\d+[.)])\s+/, '').trim()
+    if (!l) continue
+    const prev = asks[asks.length - 1]
+    if (prev && GUIDE.test(l) && !/\?\s*$/.test(l)) { prev.text = `${prev.text} ${l}`; continue }
+    asks.push(readAsk(l) ?? { kind: 'freeform', text: l })
+  }
+  if (!asks.length) throw new Error('Type at least one question, e.g. "Is the answer above supported by the tool results?"')
+  return { asks, input: input || undefined }
+}
+
+/** The helper-model output for one freeform line, before it is checked. */
+export interface FormattedAsk { kind?: string; question?: string; options?: unknown; levels?: unknown; items?: unknown }
+
+/** Turns what the helper model wrote into asks the app can send; anything malformed falls back to a yes/no question. */
+export function fromFormatted(list: FormattedAsk[], fallback: string): DecisionAsk[] {
+  const strs = (v: unknown) => (Array.isArray(v) ? v.map((x) => cleanId(String(x))).filter(Boolean) : [])
+  const out: DecisionAsk[] = []
+  for (const f of list) {
+    const text = String(f.question ?? '').trim() || fallback
+    const kind = String(f.kind ?? '').toLowerCase()
+    const src = { source: 'formatted' as const }
+    if (kind === 'choice' && strs(f.options).length >= 2) out.push({ kind: 'choice', text, options: optionsOf(strs(f.options).slice(0, 255)), ...src })
+    else if (kind === 'rank' && strs(f.items).length >= 2) out.push({ kind: 'rank', text, items: [...new Set(strs(f.items))].slice(0, 100), ...src })
+    else if (kind === 'score') { const lv = strs(f.levels); out.push({ kind: 'score', text, levels: lv.length >= 2 ? lv.slice(0, 255) : range(1, 5), ...src }) }
+    else out.push({ kind: 'noul', text, ...src })
+  }
+  return out.length ? out : [{ kind: 'noul', text: fallback, source: 'formatted' }]
+}
+
+/** Question ids sent to the API for each ask: `q1`, `q2`, … and `q3_1`, `q3_2`, … for the items of a rank. */
+export function decisionQuestions(asks: DecisionAsk[]): Record<string, DecisionQuestion> {
+  const qs: Record<string, DecisionQuestion> = {}
+  asks.forEach((a, i) => {
+    const id = `q${i + 1}`
+    if (a.kind === 'noul' || a.kind === 'freeform') qs[id] = { type: 'noul', instructions: a.text }
+    else if (a.kind === 'choice') qs[id] = { type: 'choice', instructions: a.text, criteria: a.options }
+    else if (a.kind === 'score') qs[id] = { type: 'score', instructions: a.text, criteria: a.levels }
+    else a.items.forEach((it, k) => { qs[`${id}_${k + 1}`] = { type: 'score', instructions: `Rate "${it}" on: ${a.text}. 1 = lowest, 10 = highest.`, criteria: RANK_LEVELS } })
+  })
+  const n = Object.keys(qs).length
+  if (n > MAX_DECISION_QUESTIONS) throw new Error(`That is ${n} questions; at most ${MAX_DECISION_QUESTIONS} per message`)
+  return qs
+}
+
+/** One-line description of an ask, for the composer preview and the "request sent" block. */
+export function describeAsk(a: DecisionAsk): string {
+  if (a.kind === 'noul') return 'yes/no'
+  if (a.kind === 'choice') return `pick one of ${Object.keys(a.options).length}: ${Object.keys(a.options).slice(0, 5).join(', ')}${Object.keys(a.options).length > 5 ? ', …' : ''}`
+  if (a.kind === 'score') return /^\d+$/.test(a.levels[0]) && /^\d+$/.test(a.levels[a.levels.length - 1]) ? `score ${a.levels[0]}–${a.levels[a.levels.length - 1]}` : `score: ${a.levels.join(' < ')}`
+  if (a.kind === 'rank') return `rank ${a.items.length}: ${a.items.slice(0, 5).join(', ')}${a.items.length > 5 ? ', …' : ''}`
+  return 'plain words: a helper model will format it'
+}
+
+/** What the composer shows while a decision model is selected and the user is typing. */
+export function previewDecision(prompt: string): { ok: true; lines: string[]; freeform: number } | { ok: false; error: string } {
+  try {
+    const p = planDecision(prompt)
+    return { ok: true, lines: p.asks.map((a, i) => `${i + 1}. ${describeAsk(a)}`).concat(p.input !== undefined ? ['judging the text below ---'] : []), freeform: p.asks.filter((a) => a.kind === 'freeform').length }
+  } catch (e) {
+    return { ok: false, error: (e as Error).message }
+  }
+}
+
+/** An answer from the Gemini Decisions API (the fields the app reads). */
+export type DecisionAnswer =
+  | { type: 'noul'; noul: number; confidence: number }
+  | { type: 'choice'; choice: string; confidence: number; probabilities: Record<string, number> }
+  | { type: 'score'; score: number; confidence: number; probabilities: Record<string, number>; legend?: Record<string, string> }
+
+const pct = (x: number) => `${Math.round(x * 100)}%`
+const cell = (s: string) => s.replace(/\|/g, '\\|').replace(/\n+/g, ' ')
+
+/**
+ * Renders answers as a markdown table. `threshold`: confidence below it is marked "unsure" so a reader
+ * (or the agent) knows to check by other means. A rank is one row: items ordered by their mean score (1–10).
+ */
+export function decisionTable(asks: DecisionAsk[], answers: Record<string, DecisionAnswer | undefined>, threshold = 0.8): string {
+  const rows = asks.map((q, i) => {
+    const id = `q${i + 1}`
+    if (q.kind === 'rank') {
+      const scored = q.items.map((it, k) => ({ it, a: answers[`${id}_${k + 1}`] })).filter((x) => x.a?.type === 'score') as Array<{ it: string; a: Extract<DecisionAnswer, { type: 'score' }> }>
+      if (!scored.length) return `| ${cell(q.text)} | (no answer) | | |`
+      // mean score is 0-based (level i = criteria[i]); shown on the 1–10 scale
+      scored.sort((x, y) => y.a.score - x.a.score)
+      const low = Math.min(...scored.map((x) => x.a.confidence))
+      const order = scored.map((x, k) => `${k + 1}. ${cell(x.it)}`).join(' · ')
+      const means = scored.map((x) => `${cell(x.it)} ${(x.a.score + 1).toFixed(1)}`).join(', ')
+      const ties = scored.some((x, k) => k && Math.abs(x.a.score - scored[k - 1].a.score) < 0.25)
+      return `| Rank by: ${cell(q.text)} | **${order}**${low < threshold || ties ? ' · unsure' : ''} | lowest ${pct(low)} | mean score of 10: ${means}${ties ? ' (some are close)' : ''} |`
+    }
+    const a = answers[id]
+    if (!a) return `| ${cell(q.text)} | (no answer) | | |`
+    const sure = a.confidence >= threshold ? '' : ' · unsure'
+    if (a.type === 'noul') return `| ${cell(q.text)} | **${a.noul >= 0.5 ? 'Yes' : 'No'}**${sure} | ${pct(a.confidence)} | yes ${pct(a.noul)} |`
+    if (a.type === 'choice') {
+      const probs = Object.entries(a.probabilities).sort((x, y) => y[1] - x[1]).slice(0, 4).map(([k, v]) => `${k} ${pct(v)}`).join(', ')
+      return `| ${cell(q.text)} | **${cell(a.choice)}**${sure} | ${pct(a.confidence)} | ${cell(probs)} |`
+    }
+    const levels = q.kind === 'score' ? q.levels : []
+    const top = Object.entries(a.probabilities).sort((x, y) => y[1] - x[1])[0]
+    const name = (k: string) => a.legend?.[k] ?? levels[Number(k)] ?? k
+    const probs = Object.entries(a.probabilities).sort((x, y) => y[1] - x[1]).slice(0, 5).map(([k, v]) => `${name(k)} ${pct(v)}`).join(', ')
+    return `| ${cell(q.text.replace(/ Score from \d+ \(lowest\) to \d+ \(highest\)\.$/, ''))} | **${cell(name(top?.[0] ?? String(Math.round(a.score))))}**${sure} | ${pct(a.confidence)} | ${cell(probs)} |`
+  })
+  return ['| Question | Answer | Confidence | Probabilities |', '|---|---|---|---|', ...rows].join('\n')
+}
+
+/** One question per line, so a long list of levels doesn't fill the screen. */
+const compactJson = (qs: Record<string, DecisionQuestion>) => `{\n${Object.entries(qs).map(([k, v]) => `  ${JSON.stringify(k)}: ${JSON.stringify(v)}`).join(',\n')}\n}`
+
+/** The "request sent" block under a decision reply: what the app understood and the exact questions sent. */
+export function decisionRequestBlock(asks: DecisionAsk[], questions: Record<string, DecisionQuestion>, inputNote: string, helper?: string): string {
+  const formatted = asks.filter((a) => a.kind !== 'freeform' && a.source === 'formatted').length
+  const lines = asks.map((a, i) => `${i + 1}. **${describeAsk(a)}**${a.kind !== 'freeform' && a.source === 'formatted' ? ' _(formatted from your words)_' : ''}: ${a.text.replace(/ Score from \d+ \(lowest\) to \d+ \(highest\)\.$/, '')}`)
+  const n = Object.keys(questions).length
+  const summary = `Request sent: ${n} question${n === 1 ? '' : 's'}${formatted && helper ? `, ${formatted} formatted by ${helper}` : ''}`
+  return `<details><summary>${summary}</summary>\n\n${lines.join('\n')}\n\nJudged: ${inputNote}\n\n\`\`\`json\n${compactJson(questions)}\n\`\`\`\n\n</details>`
+}
+
 /**
  * Parses Vertex model lines: `anthropic/claude-sonnet-5`, `google/gemini-2.5-pro @us-central1`,
  * `zai-org/glm-5.2-maas describe` (text-only: images are transcribed by the vision model),
- * `google/gemini-3.8-flash-tts voice=Puck` (text-to-speech; `tts` marks a model whose id doesn't end in -tts).
+ * `google/gemini-3.8-flash-tts voice=Puck` (text-to-speech; `tts` marks a model whose id doesn't end in -tts),
+ * `google/gemini-decision-2` (decision model; `decision` marks a model whose id doesn't match gemini-decision-N).
  * Blank lines and `#` comments are ignored.
  */
 export function parseVertexModels(lines: string[], defaultLocation = 'global'): VertexModel[] {
@@ -124,8 +369,10 @@ export function parseVertexModels(lines: string[], defaultLocation = 'global'): 
       else if (/^(describe|text-only|novision)$/i.test(t)) m.vision = 'describe'
       else if (/^tts$/i.test(t)) m.tts = m.tts ?? { voice: DEFAULT_TTS_VOICE }
       else if (/^voice=\S+$/i.test(t)) m.tts = { voice: t.slice(6) }
+      else if (/^decision$/i.test(t)) m.decision = true
     }
     if (!m.tts && isTtsId(m.id)) m.tts = { voice: DEFAULT_TTS_VOICE }
+    if (!m.tts && isDecisionId(m.id)) m.decision = true
     if (!out.some((x) => x.id === m.id)) out.push(m)
   }
   return out

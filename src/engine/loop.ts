@@ -1,5 +1,5 @@
 import { servedModel } from '../shared/providers'
-import type { Message, ModelAdapter, Hooks } from './types'
+import type { AnswerCheckHook, Message, ModelAdapter, Hooks } from './types'
 import type { ToolDef, ToolContext, ToolImage } from './tools/types'
 import { TOOL_IMAGE_TAG } from './content'
 import { estimateTokens, isContextOverflow, shrinkToolResults } from './compact'
@@ -28,6 +28,8 @@ export interface LoopOptions {
   drainInput?: () => Message[]
   /** Waits between tries of a failed model call (default RETRY_DELAYS_MS); its length + 1 is the number of tries. For tests. */
   retryDelaysMs?: number[]
+  /** Checks a final answer before it is accepted; a returned note sends the model back for another turn. Absent = accept as is. */
+  checkAnswer?: AnswerCheckHook
 }
 
 export class AbortedError extends Error { constructor() { super('cancelled') } }
@@ -58,6 +60,7 @@ async function callModel(o: LoopOptions, messages: Message[]): Promise<Reply> {
           asm.push(d)
           if (d.type === 'text') { streamed = true; o.hooks.onEvent({ kind: 'text', agentId: o.agentId, text: d.text }) }
           else if (d.type === 'reasoning') { streamed = true; if (o.reasoning !== 'off') o.hooks.onEvent({ kind: 'reasoning', agentId: o.agentId, text: d.text }) }
+          else if (d.type === 'decision') o.hooks.onEvent({ kind: 'decision', agentId: o.agentId, ...d.report })
           else if (d.type === 'usage') o.hooks.onEvent({ kind: 'usage', agentId: o.agentId, model: servedModel(o.model, d.model), prompt: d.prompt, completion: d.completion, cached: d.cached, cacheWrite: d.cacheWrite })
         }
         const msg: Reply = asm.message()
@@ -137,9 +140,23 @@ async function callModelFitting(o: LoopOptions, messages: Message[]): Promise<Re
   }
 }
 
+/** Wraps the note an answer check sends back, so the transcript and recall can tell it from a user message. */
+export const ANSWER_CHECK_OPEN = '<answer_check>'
+export const ANSWER_CHECK_CLOSE = '</answer_check>'
+
+/** Runs the optional answer check; any failure means "accept the answer" (the loop's behavior without a check). */
+async function checkAnswer(o: LoopOptions, messages: Message[], answer: string, attempt: number): Promise<string | null> {
+  if (!o.checkAnswer || o.signal.aborted) return null
+  try {
+    const note = await o.checkAnswer({ agentId: o.agentId, messages, answer, attempt, signal: o.signal, report: (r) => o.hooks.onEvent({ kind: 'decision', agentId: o.agentId, ...r }) })
+    return o.signal.aborted ? null : note?.trim() || null
+  } catch { return null }
+}
+
 /** Runs model/tool turns until the model answers without tool calls. Mutates `messages`. Returns final text. */
 export async function runLoop(o: LoopOptions, messages: Message[]): Promise<string> {
   const max = () => typeof o.maxTurns === 'function' ? o.maxTurns() : o.maxTurns
+  let checks = 0
   for (let turn = 0; turn < max(); turn++) {
     if (o.signal.aborted) throw new AbortedError()
     const notes = o.drainNotifications?.() ?? []
@@ -150,7 +167,13 @@ export async function runLoop(o: LoopOptions, messages: Message[]): Promise<stri
     delete msg.truncated
     messages.push(msg)
     o.hooks.onEvent({ kind: 'assistant_done', agentId: o.agentId, message: msg })
-    if (!msg.tool_calls?.length) return msg.content ?? ''
+    if (!msg.tool_calls?.length) {
+      const answer = msg.content ?? ''
+      const note = turn + 1 < max() ? await checkAnswer(o, messages, answer, checks++) : null
+      if (!note) return answer
+      messages.push({ role: 'user', content: `<system_notification>${ANSWER_CHECK_OPEN}${note}${ANSWER_CHECK_CLOSE}</system_notification>` })
+      continue
+    }
     if (truncated) o.hooks.onEvent({ kind: 'error', agentId: o.agentId, message: 'The model hit its output token limit mid-reply; cut-off tool calls were not run and the model was asked to retry in smaller parts.' })
     const images: Array<ToolImage & { caption: string }> = []
     const results = await Promise.all(msg.tool_calls.map((c) => runTool(o, c, truncated, images)))
