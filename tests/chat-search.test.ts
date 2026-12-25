@@ -14,14 +14,14 @@ const mk = (store: Store, id: string, title: string, turns: [string, string][], 
 
 describe('sidebar chat search', () => {
   const store = new Store(fs.mkdtempSync(path.join(os.tmpdir(), 'chat-search-')))
-  mk(store, 'a', 'assortment opportunity: new attr ranking', [['Show the attribute ranking for chilled juice', 'Ranked 12 attributes; Brand leads.'], ['commit and merge', 'Merged as 20620a3.']], 10)
+  mk(store, 'a', 'pricing study: new feature ranking', [['Show the feature ranking for the sample data', 'Ranked 12 attributes; Brand leads.'], ['commit and merge', 'Merged as 20620a3.']], 10)
   mk(store, 'b', 'talent assessment', [['Build the 9box slide', 'Drill-down restored on the 9Box grid.']], 20)
 
   it('needs every word, matches word starts, and returns the turn with a marked snippet', () => {
     const r = store.searchChats('chill rank')
     expect(r.map((h) => [h.sessionId, h.turn, h.where])).toEqual([['a', 0, 'prompt']])
     expect(r[0].snippet).toContain('\u0001chilled\u0002')
-    expect(r[0].title).toBe('assortment opportunity: new attr ranking')
+    expect(r[0].title).toBe('pricing study: new feature ranking')
   })
   it('finds words that are only in an answer, and turns after the first', () => {
     expect(store.searchChats('20620a3').map((h) => [h.sessionId, h.turn, h.where])).toEqual([['a', 1, 'answer']])

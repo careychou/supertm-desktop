@@ -1,4 +1,4 @@
-// 1.5.23 regressions from "wmt item - assortment opportunity · fork": a ~1M-token chat undercounted by ~20%,
+// Regressions from a long tool-heavy chat: a ~1M-token chat undercounted by ~20%,
 // "prompt is too long: 1001731 tokens > 1000000" after a too-small cut, and "Auto-compact failed: terminated"
 // with a compaction model on a disabled provider.
 import { describe, it, expect } from 'vitest'
@@ -128,9 +128,9 @@ describe('compaction', () => {
 
 describe('compaction model setting', () => {
   const providers: ProviderEntry[] = [
-    { id: 'vertex', name: 'HEB GCP Model Bank', kind: 'vertex', baseUrl: '', apiKey: '', models: ['anthropic/claude-opus-5-5', 'google/gemini-3.8-flash'] },
-    { id: 'default', name: 'HEB GCP Model Bank', kind: 'openai', baseUrl: 'http://127.0.0.1:4141/v1', apiKey: '', enabled: false },
-    { id: 'azure', name: 'HEB Azure', kind: 'azure', baseUrl: 'https://x', apiKey: '', deployments: ['claude-fable-5-2'] }
+    { id: 'vertex', name: 'Google Vertex AI', kind: 'vertex', baseUrl: '', apiKey: '', models: ['anthropic/claude-opus-5-5', 'google/gemini-3.8-flash'] },
+    { id: 'default', name: 'Old endpoint', kind: 'openai', baseUrl: 'http://127.0.0.1:8000/v1', apiKey: '', enabled: false },
+    { id: 'azure', name: 'Azure OpenAI', kind: 'azure', baseUrl: 'https://x', apiKey: '', deployments: ['gpt-deploy'] }
   ]
   it('re-points a model on a disabled provider to the enabled provider that lists it', () => {
     expect(resolveCompactModel('default::google/gemini-3.8-flash', providers, 'google/gemini-3.8-flash')).toBe('google/gemini-3.8-flash')
@@ -139,7 +139,7 @@ describe('compaction model setting', () => {
     expect(resolveCompactModel('gone::some-model', providers, 'google/gemini-3.8-flash')).toBe('google/gemini-3.8-flash')
   })
   it('keeps valid choices and "same as the chat"', () => {
-    expect(resolveCompactModel('azure::claude-fable-5-2', providers, 'google/gemini-3.8-flash')).toBe('azure::claude-fable-5-2')
+    expect(resolveCompactModel('azure::gpt-deploy', providers, 'google/gemini-3.8-flash')).toBe('azure::gpt-deploy')
     expect(resolveCompactModel('google/gemini-3.8-flash', providers, 'x')).toBe('google/gemini-3.8-flash')
     expect(resolveCompactModel('', providers, 'x')).toBe('')
   })
