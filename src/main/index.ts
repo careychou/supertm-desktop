@@ -306,6 +306,12 @@ function registerIpc() {
     }
     void run(id, getLive(id), prompt, atts, qid)
   })
+  ipcMain.handle('retry', (_e, id: string) => {
+    const s = getLive(id)
+    if (!s.canRetry) return false
+    void run(id, s)
+    return true
+  })
   ipcMain.handle('unqueue', (_e, id: string, qid: string) => live.get(id)?.unqueue(qid) ?? false)
   ipcMain.handle('prepareAttachments', (_e, inputs: AttachInput[]) => prepare(inputs))
   ipcMain.handle('pickAttachments', async () => {

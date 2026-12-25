@@ -4,6 +4,7 @@ import { buildUserContent, type Attachment } from './content'
 import { loadRegistry, type Registry } from './registry/registry'
 import { AgentManager } from './manager'
 import { runLoop, AbortedError } from './loop'
+import { isTransient } from './retry'
 import { selectTools } from './tools'
 import type { ToolContext, ToolDef } from './tools/types'
 import { ShellManager } from './tools/shell'
@@ -136,7 +137,7 @@ export class Session {
     } catch (e: any) {
       status = e instanceof AbortedError || controller.signal.aborted ? 'cancelled' : 'failed'
       text = status === 'cancelled' ? 'cancelled' : (e?.message ?? String(e))
-      if (status === 'failed') this.o.hooks.onEvent({ kind: 'error', agentId: MAIN_ID, message: text })
+      if (status === 'failed') this.o.hooks.onEvent({ kind: 'error', agentId: MAIN_ID, message: text, retryable: isTransient(e) || isTransient(e?.cause) })
       this.repairHistory()
       const dropped = this.queue.splice(0).flatMap((q) => (q.qid ? [q.qid] : []))
       if (dropped.length) this.o.hooks.onEvent({ kind: 'queue_cleared', agentId: MAIN_ID, qids: dropped })
@@ -147,6 +148,24 @@ export class Session {
     }
     if (this.manager.hasPendingNotifications(MAIN_ID)) queueMicrotask(() => this.onIdleNotification?.())
     return { status, text }
+  }
+
+  /**
+   * True when the conversation is waiting for the model's next reply: the last message is the user's prompt
+   * or tool results, which is where a run that failed on a model call stops (nothing is added until a reply is complete).
+   */
+  get canRetry(): boolean {
+    const last = this.messages[this.messages.length - 1]
+    return !this.busy && this.messages.length > 1 && last?.role !== 'assistant'
+  }
+
+  /**
+   * Runs the main loop again from where a failed run stopped, without adding a prompt: the model is asked
+   * for the reply it could not give. Returns 'skipped' when there is nothing to retry or a run is in progress.
+   */
+  async retry(): Promise<{ status: 'completed' | 'failed' | 'cancelled' | 'queued' | 'skipped'; text: string }> {
+    if (!this.canRetry) return { status: 'skipped', text: '' }
+    return this.send()
   }
 
   /** Removes a queued prompt before it reaches the model. Returns false if it was already sent. */

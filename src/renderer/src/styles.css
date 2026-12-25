@@ -412,6 +412,9 @@ button.danger { color: var(--fail); }
 .att-chip .att-info { font-size: 11.5px; color: #656d76; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .att-chip button { flex: none; width: 18px; height: 18px; border-radius: 50%; color: #656d76; line-height: 1; align-self: flex-start; }
 .att-chip button:hover { background: #e1e6eb; }
+.err-actions { margin-top: 6px; }
+.err-actions button { font-size: 12px; padding: 3px 10px; border: 1px solid #f1aeb5; border-radius: 6px; background: #fff; color: var(--fail); cursor: pointer; }
+.err-actions button:hover { background: #ffecec; }
 .att-chip.err { border-color: #f1aeb5; background: #fff5f5; }
 .att-chip.err .att-info { color: #b42318; }
 .att-chip.pending { opacity: .7; }

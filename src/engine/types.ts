@@ -60,7 +60,8 @@ export type AgentEvent =
   /** A sub-agent is waiting for a place (`waiting: true`) because Max concurrent model calls are already running, or has just got one. Sent only when it had to wait. */
   | { kind: 'agent_wait'; agentId: string; waiting: boolean }
   | { kind: 'usage'; agentId: string; model?: string; prompt: number; completion: number; cached?: number; cacheWrite?: number }
-  | { kind: 'error'; agentId: string; message: string }
+  /** `retryable`: the run ended on a model call that may work if tried again later (lost connection, timeout, 429, 5xx); a view offers Retry. */
+  | { kind: 'error'; agentId: string; message: string; retryable?: boolean }
   /**
    * A model call failed for a reason worth another try (dropped connection, timeout, 429, 5xx) and is tried
    * again after `delayMs`. `discarded`: part of the failed reply had already streamed; a view drops it.

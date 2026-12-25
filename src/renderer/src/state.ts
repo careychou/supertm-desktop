@@ -7,7 +7,8 @@ export type Item =
   | { t: 'assistant'; agentId: string; text: string; reasoning: string; closed?: boolean }
   | { t: 'tool'; agentId: string; callId: string; name: string; args: string; output?: string; ok?: boolean }
   | { t: 'agent'; agentId: string; name: string; mode: string; prompt: string; status: string; finalText: string; children: Item[]; /** Waiting in queue: Max concurrent model calls sub-agents are already running. */ waiting?: boolean }
-  | { t: 'error'; text: string }
+  /** `retry`: the run failed on a model call that may work if tried again; the card offers Retry while it is the last item. */
+  | { t: 'error'; text: string; retry?: boolean }
   /** A model call is being tried again; shown while it waits, removed once a reply, step or error arrives. */
   | { t: 'retry'; agentId: string; text: string }
   /** A decision check (Settings → Decision checks), folded like a Thought block; opening it shows the request and answers. */
@@ -112,7 +113,7 @@ export function applyEvent(prev: Item[], e: AgentEvent): Item[] {
       break
     }
     case 'error':
-      items.push({ t: 'error', text: e.message })
+      items.push(e.retryable ? { t: 'error', text: e.message, retry: true } : { t: 'error', text: e.message })
       break
   }
   return items

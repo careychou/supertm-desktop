@@ -93,6 +93,8 @@ export interface DeskApi {
   send(sessionId: string, prompt: string, attachments?: Attachment[], qid?: string): Promise<void>
   /** Withdraws a queued prompt; false if it already reached the model. */
   unqueue(sessionId: string, qid: string): Promise<boolean>
+  /** Asks the model again for the reply a failed run could not get (no new prompt). False when there is nothing to retry. */
+  retry(sessionId: string): Promise<boolean>
   prepareAttachments(inputs: AttachInput[]): Promise<PreparedAttachment[]>
   pickAttachments(): Promise<PreparedAttachment[]>
   /** Absolute path of a dropped/pasted File ('' when it has none, e.g. a screenshot). */

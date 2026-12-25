@@ -257,6 +257,18 @@ export function App() {
   }
   const queued = current ? queues[current.id] ?? [] : []
 
+  /** Retry on the last error card: the model is asked again for the reply the failed run could not get. */
+  const retry = async () => {
+    if (!current || busy) return
+    const id = current.id
+    const prev = itemsRef.current
+    const last = prev[prev.length - 1]
+    if (last?.t === 'error') setItems(prev.slice(0, -1))
+    stick.current = true
+    const ok = await window.desk.retry(id)
+    if (!ok) { setItems(prev.map((it, i) => (i === prev.length - 1 && it.t === 'error' ? { ...it, retry: false } : it))); flash('Nothing to retry: the last reply already arrived. Send a new message instead.') }
+  }
+
   const fork = async (turn: number) => {
     if (!current) return
     await persistCurrent()
@@ -394,7 +406,7 @@ export function App() {
             <TurnRail scroller={scroller} items={items} />
             <div className="scroll" ref={scroller} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80 }}>
               <div className="thread">
-                <ItemList items={items} live={busy} onFork={fork} />
+                <ItemList items={items} live={busy} onFork={fork} onRetry={retry} />
                 {busy && perms.length === 0 && asks.length === 0 && <div className="working"><span className="spinner" /> Working…</div>}
                 {perms.map((r) => <PermissionCard key={r.requestId} req={r} onDecide={(d) => { void window.desk.respondPermission(r.requestId, d); setPerms((x) => x.filter((y) => y.requestId !== r.requestId && !(d === 'allow_session' && y.kind === r.kind))) }} />)}
                 {asks.map((r) => <AskCard key={r.requestId} req={r} onAnswer={(a) => { void window.desk.respondAsk(r.requestId, a); setAsks((x) => x.filter((y) => y.requestId !== r.requestId)); setItems((p) => [...p, { t: 'answer', text: a }]) }} />)}

@@ -39,6 +39,7 @@ const api: DeskApi = {
   deleteSession: inv('deleteSession') as any,
   send: inv('send') as any,
   unqueue: inv('unqueue') as any,
+  retry: inv('retry') as any,
   prepareAttachments: inv('prepareAttachments') as any,
   pickAttachments: inv('pickAttachments') as any,
   pathForFile: (f: File) => { try { return webUtils.getPathForFile(f) } catch { return '' } },

@@ -219,7 +219,7 @@ function segments(items: Item[]): Seg[] {
   return out
 }
 
-export function ItemList({ items, live, onFork }: { items: Item[]; live: boolean; onFork?: (turn: number) => void }) {
+export function ItemList({ items, live, onFork, onRetry }: { items: Item[]; live: boolean; onFork?: (turn: number) => void; onRetry?: () => void }) {
   // the fork button for turn N sits at the end of turn N (just before the next user message, or at the end)
   const turnOf: number[] = []
   const turnEnds = new Map<number, number>()
@@ -256,7 +256,10 @@ export function ItemList({ items, live, onFork }: { items: Item[]; live: boolean
             )
           case 'tool': return null
           case 'agent': return <AgentCard it={it} />
-          case 'error': return <div className="err">{it.text}</div>
+          case 'error': return (
+            <div className="err">{it.text}
+              {it.retry && onRetry && !live && isLast && <div className="err-actions"><button onClick={onRetry} title="Ask the model again for this reply. Your prompt and the work so far are kept; nothing is sent twice">↻ Retry</button></div>}
+            </div>)
           case 'retry': return <div className="retry" role="status"><span className="spinner" /> {it.text}</div>
           case 'compact': return <CompactMarker it={it} />
           case 'decision': return <DecisionBlock it={it} />
