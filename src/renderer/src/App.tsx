@@ -6,6 +6,7 @@ import { applyEvent, runningBackground, settle, type Item } from './state'
 import { ItemList } from './components/Cards'
 import { CwdContext } from './Markdown'
 import { TurnRail } from './components/TurnRail'
+import { FindBar } from './components/FindBar'
 import { jumpTurn, withTurnTimes } from './turns'
 import { Composer, type Effort, type Mode } from './components/Composer'
 import { MemoryModal } from './components/MemoryModal'
@@ -83,6 +84,12 @@ export function App() {
     const key = (e: KeyboardEvent) => {
       if (e.metaKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'b') { e.preventDefault(); setSidebar((v) => !v) }
       if (e.metaKey && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'u') { e.preventDefault(); setShowUsage((v) => !v) }
+      if (e.metaKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault()
+        if (!currentRef.current) return
+        const sel = window.getSelection()?.toString().trim() ?? ''
+        setFind((f) => ({ text: sel && sel.length < 80 && !sel.includes('\n') ? sel : f?.text ?? '', n: (f?.n ?? 0) + 1 }))
+      }
     }
     window.addEventListener('keydown', key)
     return () => window.removeEventListener('keydown', key)
@@ -103,6 +110,9 @@ export function App() {
   // chats still running after the user switched away keep receiving their events here
   const bgRef = useRef(new Map<string, BgView>())
   const scroller = useRef<HTMLDivElement>(null)
+  /** ⌘F find in the open chat; `n` re-triggers it when the sidebar search opens a hit. */
+  const [find, setFind] = useState<{ text: string; turn?: number; n: number } | null>(null)
+  const [findTurns, setFindTurns] = useState<Set<number>>(new Set())
   const stick = useRef(true)
   useEffect(() => {
     // ⌥↑ / ⌥↓ jump between prompts; inside a non-empty composer they keep their usual text-editing meaning
@@ -209,8 +219,9 @@ export function App() {
     else await window.desk.saveItems(current.id, itemsRef.current)
   }
 
-  const open = async (id: string) => {
-    if (id === current?.id) return
+  const open = async (id: string, hit?: { text: string; turn: number }) => {
+    if (id === current?.id) { if (hit) setFind((f) => ({ ...hit, n: (f?.n ?? 0) + 1 })); return }
+    setFind(null)
     await persistCurrent()
     // From here on the old chat's events must go to its background view, not to the screen: currentRef is
     // otherwise only updated on the next render, and an event arriving in between (a running chat streams
@@ -222,13 +233,15 @@ export function App() {
     const its = bg ? bg.items : withTurnTimes(r.items as Item[], r.turnTimes)
     currentRef.current = r.session
     setCurrent(r.session); setItems(r.busy ? its : settle(its)); setBusy(r.busy); setPerms(r.busy ? bg?.perms ?? [] : []); setAsks(r.busy ? bg?.asks ?? [] : []); setTokens(bg?.tokens ?? r.tokens)
-    stick.current = true
+    stick.current = !hit
+    if (hit) setFind((f) => ({ ...hit, n: (f?.n ?? 0) + 1 }))
   }
 
   const newChat = async (folder: string) => {
     await persistCurrent()
     currentRef.current = null
     if (folder) setDraftCwd(folder)
+    setFind(null)
     setCurrent(null); setItems([]); setBusy(false); setPerms([]); setAsks([]); setFolderMenu(false); setDraftEffort(null); setDraftMode(null); setDraftMem(emptyMemory()); setTokens(0)
   }
 
@@ -409,7 +422,8 @@ export function App() {
         ) : (
           <>
             <div className="scroll-wrap">
-            <TurnRail scroller={scroller} items={items} />
+            <TurnRail scroller={scroller} items={items} marked={find ? findTurns : undefined} />
+            {find && current && <FindBar key={current.id} scroller={scroller} items={items} initial={find} onTurns={setFindTurns} onClose={() => setFind(null)} />}
             <div className="scroll" ref={scroller} onScroll={(e) => { const el = e.currentTarget; stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80 }}>
               <div className="thread">
                 <ItemList items={items} live={busy} onFork={fork} onRetry={retry} />

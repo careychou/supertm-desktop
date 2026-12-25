@@ -6,7 +6,7 @@ import { currentTurn, offsetIn, promptTops, scrollToTurn, turnSummaries, turnTim
 const when = (t: TurnSummary) => (t.at ? `${t.approx ? '~' : ''}${turnTime(t.at)}` : '')
 
 /** Copilot-style turn navigation: a tick per prompt on the right edge, plus the current prompt pinned on top. */
-export function TurnRail({ scroller, items }: { scroller: RefObject<HTMLDivElement | null>; items: Item[] }) {
+export function TurnRail({ scroller, items, marked }: { scroller: RefObject<HTMLDivElement | null>; items: Item[]; /** Turns with find matches. */ marked?: Set<number> }) {
   const turns = useMemo(() => turnSummaries(items), [items])
   const [pos, setPos] = useState({ active: 0, pinned: false })
   const [hover, setHover] = useState<number | null>(null)
@@ -45,12 +45,12 @@ export function TurnRail({ scroller, items }: { scroller: RefObject<HTMLDivEleme
           <span className="turn-sticky-text">{cur.prompt}</span>
         </button>
       )}
-      {turns.length > 1 && (
+      {(turns.length > 1 || (marked && marked.size > 0)) && (
         <nav className="turn-rail" aria-label="Turns" onMouseLeave={() => setHover(null)}>
           {turns.map((t, i) => (
             <button
               key={i}
-              className={`turn-tick${i === pos.active ? ' on' : ''}`}
+              className={`turn-tick${i === pos.active ? ' on' : ''}${marked?.has(i) ? ' hit' : ''}`}
               style={{ height: step }}
               aria-label={`Turn ${i + 1}${t.at ? ` (${when(t)})` : ''}: ${t.prompt}`}
               onMouseEnter={() => setHover(i)}

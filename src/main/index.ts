@@ -274,6 +274,10 @@ function registerIpc() {
     pushSessions()
     return row
   })
+  ipcMain.handle('searchChats', (_e, query: string, limit?: number) => {
+    for (const [sid, sess] of live) indexTurns(sid, sess.history) // include the newest turns of open chats
+    return store.searchChats(query, limit)
+  })
   ipcMain.handle('openSession', (_e, id: string) => {
     const session = store.getSession(id)
     const l = live.get(id)

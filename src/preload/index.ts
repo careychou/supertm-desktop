@@ -9,6 +9,7 @@ const api: DeskApi = {
   removeFolder: inv('removeFolder') as any,
   forkSession: inv('forkSession') as any,
   openSession: inv('openSession') as any,
+  searchChats: inv('searchChats') as any,
   renameSession: inv('renameSession') as any,
   reorderSession: inv('reorderSession') as any,
   moveSession: inv('moveSession') as any,

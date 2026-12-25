@@ -1,7 +1,7 @@
 import type { UpdateCheck, UpdateState } from './updates'
 import type { UsageReport } from './usage'
 import type { AgentEvent, PermissionDecision, PermissionKind } from '../engine/types'
-import type { SessionRow, FolderRow, BookmarkRow } from '../main/store'
+import type { SessionRow, FolderRow, BookmarkRow, ChatSearchHit } from '../main/store'
 import type { Memory } from './memory'
 import type { ExternalSource, SyncCandidate, SyncChoice, SyncImportResult, SyncManifest } from './sync'
 import type { Settings } from '../main/settings'
@@ -20,7 +20,7 @@ export interface AttachInput { path?: string; name?: string; data?: Uint8Array }
 export interface PreparedAttachment { id: string; att?: Attachment; meta: AttachMeta; error?: string }
 export type { Memory }
 export type { SkillDraft, SkillFileDraft, SkillFileOut, SecretFinding }
-export type { AgentEvent, SessionRow, FolderRow, BookmarkRow, Settings, PermissionDecision, ModelGroup, ProviderEntry }
+export type { AgentEvent, SessionRow, FolderRow, BookmarkRow, ChatSearchHit, Settings, PermissionDecision, ModelGroup, ProviderEntry }
 export interface Listing { sessions: SessionRow[]; folders: FolderRow[]; bookmarks: BookmarkRow[] }
 export interface CompactItem { t: 'compact'; auto: boolean; model?: string; summarized: number; dropped: number; before: number; after: number; summary: string; keptTurns?: number[]; summarizedTurns?: number[]; droppedTurns?: number[] }
 export interface TurnInfo { index: number; user: string; answer: string; tools: string[]; tokens: number }
@@ -52,6 +52,8 @@ export interface DeskApi {
   removeFolder(path: string): Promise<void>
   forkSession(id: string, turn: number): Promise<SessionRow>
   /** `turnTimes`: when each turn finished (UI turn → epoch ms) from the recall index, for prompts saved without their own time. */
+  /** Searches every chat's prompts and answers; each word must match (as a word or its start). */
+  searchChats(query: string, limit?: number): Promise<ChatSearchHit[]>
   openSession(id: string): Promise<{ session: SessionRow; items: unknown[]; busy: boolean; tokens: number; turnTimes?: Record<number, number> }>
   renameSession(id: string, title: string): Promise<void>
   reorderSession(id: string, targetId: string, before: boolean): Promise<void>

@@ -9,6 +9,8 @@ import { entriesFromItems, entryOf, ftsQuery, type RecallHit, type RecallScope }
 
 export interface UsageRec { ts: number; session_id: string; agent_id: string; model: string; prompt: number; cached: number; cache_write: number; completion: number }
 export interface SessionRow { id: string; title: string; cwd: string; model: string; created_at: number; updated_at: number; parent_id: string | null; fork_turn: number | null; reasoning?: string | null; mode?: string | null; memories?: string | null; sort_order?: number | null; compact_offset?: number | null; turn_map?: string | null; origin?: string | null }
+/** A sidebar search hit: one turn of a chat. The snippet marks matched words with \u0001 … \u0002. */
+export interface ChatSearchHit { sessionId: string; turn: number; ts: number; title: string; cwd: string; where: 'prompt' | 'answer'; snippet: string }
 export interface FolderRow { path: string; added_at: number; memory?: string | null }
 /** A bookmark folder (id) or a pinned session (session_id), nested via parent_id (null = top of Bookmarks). */
 export interface BookmarkRow { id: string; kind: 'folder' | 'pin'; name: string | null; session_id: string | null; parent_id: string | null; sort_order: number; collapsed: number }
@@ -304,6 +306,26 @@ export class Store {
     const exact = rows.filter((r) => r.title.toLowerCase() === n)
     return exact.length ? exact : rows
   }
+  /**
+   * Sidebar search across every chat's turns (the recall index): each word of `query` must appear, as a word or the
+   * start of one. Best matches first, with a short highlighted snippet of the prompt or the answer.
+   */
+  searchChats(query: string, limit = 40): ChatSearchHit[] {
+    const words = (query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).slice(0, 12)
+    if (!words.length) return []
+    const match = words.map((w) => `"${w}"*`).join(' AND ')
+    try {
+      const rows = this.db.prepare(`SELECT t.session_id, t.turn, t.ts, s.title, s.cwd,
+          snippet(turn_fts, 0, '\u0001', '\u0002', '…', 14) AS u, snippet(turn_fts, 1, '\u0001', '\u0002', '…', 14) AS a
+        FROM turn_fts JOIN turn_index t ON t.id = turn_fts.rowid JOIN sessions s ON s.id = t.session_id
+        WHERE turn_fts MATCH ? ORDER BY bm25(turn_fts, 2.0, 1.0, 0.5), t.ts DESC LIMIT ?`).all(match, Math.max(1, Math.min(200, limit))) as any[]
+      return rows.map((r) => {
+        const inUser = String(r.u ?? '').includes('\u0001')
+        return { sessionId: r.session_id, turn: r.turn, ts: r.ts ?? 0, title: r.title ?? '', cwd: r.cwd ?? '', where: inUser ? 'prompt' : 'answer', snippet: String((inUser ? r.u : r.a) || r.u || '') }
+      })
+    } catch { return [] }
+  }
+
   searchTurns(query: string, scope: RecallScope, sessionId: string, limit = 5, only?: string[]): RecallHit[] {
     const match = ftsQuery(query)
     if (!match) return []

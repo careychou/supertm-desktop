@@ -1,5 +1,6 @@
+import { useEffect, useRef, useState } from 'react'
+import { SearchResults } from './SidebarSearch'
 import { UsageRing, fmtUsd } from './UsageModal'
-import { useRef, useState } from 'react'
 import type { BookmarkRow, FolderRow, SessionRow } from '../../../shared/api'
 import { buildTree, canNest, isWithin, pinnedAncestor, shownParent, subtreeIds, subtreeOf, type TreeNode } from '../../../shared/fork'
 import { MoveModal } from './MoveModal'
@@ -15,7 +16,8 @@ interface Props {
   busyIds: Set<string>
   /** Chats in Bookmarks (and their sub-chats) are left out of their working folder. */
   hidePinned?: boolean
-  onOpen(id: string): void
+  /** `hit` opens the chat at a turn with the words found highlighted (sidebar search). */
+  onOpen(id: string, hit?: { text: string; turn: number }): void
   onNewChat(cwd: string): void
   onDelete(s: SessionRow): void
   onAddFolder(): void
@@ -344,6 +346,16 @@ function FolderGroup({ folder, sessions, c }: { folder: FolderRow; sessions: Ses
 }
 
 export function Sidebar(p: Props) {
+  const [q, setQ] = useState('')
+  const searchRef = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    // ⌘K (or ⌘⇧F) jumps to the chat search
+    const key = (e: KeyboardEvent) => {
+      if (e.metaKey && !e.altKey && ((!e.shiftKey && e.key.toLowerCase() === 'k') || (e.shiftKey && e.key.toLowerCase() === 'f'))) { e.preventDefault(); searchRef.current?.focus(); searchRef.current?.select() }
+    }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  }, [])
   const [menu, setMenu] = useState<MenuState | null>(null)
   const [editing, setEditing] = useState<string | null>(null)
   const [bmOpen, setBmOpen] = useState(true)
@@ -367,7 +379,13 @@ export function Sidebar(p: Props) {
         <button className="icon" title="Hide sidebar (⌘B)" onClick={p.onCollapse}>◧</button>
       </div>
       <button className="new-chat" onClick={() => p.onNewChat('')}>✎ New chat</button>
-      <div className="sessions">
+      <div className="side-search">
+        <span className="side-search-icon" aria-hidden>⌕</span>
+        <input ref={searchRef} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search chats  ⌘K" aria-label="Search chats" spellCheck={false}
+          onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setQ(''); searchRef.current?.blur() } }} />
+        {q && <button className="side-search-clear" onClick={() => { setQ(''); searchRef.current?.focus() }} title="Clear (Esc)" aria-label="Clear search">✕</button>}
+      </div>
+      {q.trim() ? <div className="sessions"><SearchResults q={q} sessions={p.sessions} currentId={p.currentId} onOpen={p.onOpen} /></div> : <div className="sessions">
         <div className="folder-group bookmarks" ref={bmRef}>
           <div className={`folder-row section${bmRoot.cls}`} onDragOver={bmRoot.props.onDragOver} onDragLeave={bmRoot.props.onDragLeave} onDrop={bmRoot.props.onDrop}
             onClick={() => setBmOpen(!bmOpen)} title="Drop a chat here to pin it">
@@ -383,7 +401,7 @@ export function Sidebar(p: Props) {
         <div className="side-divider" />
         {p.folders.map((f) => <FolderGroup key={f.path} folder={f} sessions={p.sessions.filter((s) => s.cwd === f.path)} c={c} />)}
         <button className="add-folder" onClick={p.onAddFolder}>＋ Add working folder</button>
-      </div>
+      </div>}
       <div className="side-bottom">
         <span className="brand">{BRAND.logo && <img src={BRAND.logo} alt="" />}{BRAND.short}</span>
         <button className="usage-btn" onClick={p.onUsage}
