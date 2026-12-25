@@ -78,6 +78,10 @@ export class Store {
     this.db.prepare('INSERT INTO usage (ts, session_id, agent_id, model, prompt, cached, cache_write, completion) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
       .run(u.ts, u.session_id, u.agent_id, u.model, u.prompt, u.cached, u.cache_write, u.completion)
   }
+  /** The chat's latest main-agent model call (prompt tokens as the provider counted them). */
+  lastPromptTokens(sessionId: string): { prompt: number; ts: number } | undefined {
+    return this.db.prepare("SELECT prompt, ts FROM usage WHERE session_id = ? AND agent_id = 'main' AND prompt > 0 ORDER BY ts DESC LIMIT 1").get(sessionId) as any
+  }
   /** Usage records since `ts`, with the chat title (null once the chat is deleted). */
   usageSince(ts: number): Array<UsageRec & { title: string | null }> {
     return this.db.prepare('SELECT u.*, s.title AS title FROM usage u LEFT JOIN sessions s ON s.id = u.session_id WHERE u.ts >= ? ORDER BY u.ts').all(ts) as any

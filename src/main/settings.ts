@@ -3,7 +3,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { app, safeStorage } from 'electron'
 import { defaultProvider } from '../engine/config'
-import { migrateProviders, type ProviderEntry } from '../shared/providers'
+import { migrateProviders, resolveCompactModel, type ProviderEntry } from '../shared/providers'
 import { BRAND } from '../shared/brand'
 import { DEFAULT_LIMITS, type AttachLimits } from '../shared/attach'
 import { DEFAULT_TOOL_LIMITS, type ToolLimits } from '../engine/limits'
@@ -41,6 +41,8 @@ export interface Settings extends AttachLimits, ToolLimits {
   compactIdleMinutes: number
   /** Auto mode: compact regardless of idle time above this many tokens. */
   compactHardLimit: number
+  /** Context windows learned from providers' "prompt is too long" errors (model id → tokens); auto-compact runs at 80% of it. */
+  contextLimits?: Record<string, number>
   /** Auto mode: skip unless at least this many tokens would be summarized. */
   compactMinGain: number
   /** Request body cap in MB (Vertex rejects > 30 MB). */
@@ -107,7 +109,9 @@ export function loadSettings(): Settings {
       if (keep.apiKeyEnc || keep.clientSecretEnc) unreadable.set(p.id, keep)
     }
     const dec = open
-    return { ...defaults, ...migrateProviders(raw, defaults.providers[0], dec) }
+    const merged: Settings = { ...defaults, ...migrateProviders(raw, defaults.providers[0], dec) }
+    // a compaction model on a disabled/removed provider silently fell back to the chat's (large) model: re-point it
+    return { ...merged, compactModel: resolveCompactModel(merged.compactModel, merged.providers, BRAND.defaultCompactModel) }
   } catch {
     return defaults
   }

@@ -9,7 +9,7 @@ import { loadSettings, saveSettings, setSettingsDir, type Settings } from './set
 import { resolveDataHome, migrateDataHome } from './datahome'
 import { ProviderRouter } from '../engine/adapter/router'
 import { MEDIA_SCHEME } from '../engine/adapter/vertex'
-import { bareModel, isDecisionId, isTtsId, orphanToPrimary, rehomeModel, type ProviderEntry } from '../shared/providers'
+import { bareModel, resolveCompactModel, isDecisionId, isTtsId, orphanToPrimary, rehomeModel, type ProviderEntry } from '../shared/providers'
 import { COMPACT_ID, Session } from '../engine/engine'
 import { setToolLimits } from '../engine/limits'
 import { loadRegistry } from '../engine/registry/registry'
@@ -97,6 +97,12 @@ function getLive(id: string): Session {
     autoApprove: modeOf(row) === 'autopilot', stateDir: stateDirOf(id), loadImage: (p) => loadToolImage(p, settings), compactModel: () => settings.compactModel,
     extraTools: [recallTool((q, scope, limit, chat) => recallSearch(id, q, scope, limit, 0, chat)), ...(plugins?.tools ?? []), ...(excel?.tools() ?? []), ...(office?.tools() ?? [])], dynamicTools: (agentTools) => mcp?.hub.tools(row.cwd, agentTools) ?? [], recall: true,
     checkAnswer: answerCheck(decisions),
+    contextLimit: (model) => settings.contextLimits?.[model] ?? 0,
+    onContextLimit: (model, limit) => {
+      if (settings.contextLimits?.[model] === limit) return
+      settings = { ...settings, contextLimits: { ...(settings.contextLimits ?? {}), [model]: limit } }
+      try { saveSettings(settings) } catch { /* best-effort */ }
+    },
     extraPrompt: [RECALL_PROMPT, excel?.prompt(), office?.prompt()].filter(Boolean).join('\n\n') || undefined,
     hooks: {
       onEvent: (event) => {
@@ -125,6 +131,8 @@ function getLive(id: string): Session {
   })
   const sess = s
   sess.onIdleNotification = () => { void run(id, sess) }
+  // seed token calibration from this chat's last main-agent call, so a reopened chat isn't undercounted until its next call
+  try { const u = store.lastPromptTokens(id); if (u) s.calibrate(u.prompt, u.ts) } catch { /* best-effort */ }
   live.set(id, s)
   return s
 }
@@ -225,7 +233,7 @@ async function run(id: string, s: Session, prompt?: string, atts: Attachment[] =
       const turns = splitHistoryTurns(s.history)
       const last = lastCall.get(id) ?? store.getSession(id)?.updated_at ?? 0
       const d = autoCompactDecision({ mode: settings.autoCompact, tokens: s.tokenEstimate, threshold: settings.compactThreshold, hardLimit: settings.compactHardLimit,
-        idleMinutes: settings.compactIdleMinutes, idleMs: Date.now() - last, turns, keepRecent: settings.compactKeepRecent, minGain: settings.compactMinGain })
+        idleMinutes: settings.compactIdleMinutes, idleMs: Date.now() - last, turns, keepRecent: settings.compactKeepRecent, minGain: settings.compactMinGain, contextLimit: settings.contextLimits?.[s.model] ?? 0 })
       if (d.compact) {
         try { await compactSession(id, keepLastPlan(turns.length, settings.compactKeepRecent), true) }
         catch (e: any) { push({ type: 'agent', sessionId: id, event: { kind: 'error', agentId: 'main', message: `Auto-compact failed: ${e.message}` } }) }
@@ -460,7 +468,7 @@ function registerIpc() {
       s = { ...s, defaultModel: re(s.defaultModel), compactModel: re(s.compactModel), decisionModel: s.decisionModel ? re(s.decisionModel) : s.decisionModel }
       for (const [id, sess] of live) { const m = store.getSession(id)?.model; if (m) sess.setModel(m) }
     }
-    s = { ...s, skippedVersion: settings.skippedVersion }
+    s = { ...s, skippedVersion: settings.skippedVersion, compactModel: resolveCompactModel(s.compactModel, s.providers, BRAND.defaultCompactModel) }
     settings = s; saveSettings(s); currentRouter = null; setToolLimits(s)
     mcp?.hub.reload()
     for (const [id, sess] of live) {

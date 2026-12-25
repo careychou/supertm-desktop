@@ -11,7 +11,7 @@ import { ShellManager } from './tools/shell'
 import { closeSessionDb } from './tools/sql'
 import { buildMainSystem } from './prompt'
 import type { Memory } from '../shared/memory'
-import { applyCompaction, complete, clusterTurns, estimateTokens, planTurns, priorSummary, removedCount, splitHistoryTurns, summarizeTurns, type CompactPlan } from './compact'
+import { applyCompaction, calibrationRatio, complete, clusterTurns, estimateTokens, planTurns, priorSummary, removedCount, splitHistoryTurns, summarizeTurns, type CompactPlan } from './compact'
 
 export interface SessionOptions {
   adapter: ModelAdapter
@@ -48,6 +48,10 @@ export interface SessionOptions {
   extraPrompt?: string
   /** Optional final-answer check for the main agent (decision module answerCheck). Absent = answers are accepted as they are. */
   checkAnswer?: AnswerCheckHook
+  /** The provider named `model`'s context limit in a "prompt is too long" error; the host remembers it for auto-compact. */
+  onContextLimit?: (model: string, limit: number) => void
+  /** The known context window of `model` (provider tokens), or 0. */
+  contextLimit?: (model: string) => number
   /** True when the host provides a recall tool: compaction then notes that removed turns can be searched. */
   recall?: boolean
 }
@@ -88,6 +92,8 @@ export class Session {
   onIdleNotification?: () => void
 
   get isBusy() { return this.busy }
+  /** The chat's current model id. */
+  get model() { return this.o.model }
 
   setModel(model: string) { this.o.model = model; this.manager.o.model = model }
   setReasoning(r: 'off' | 'low' | 'medium' | 'high') { this.o.reasoning = r; this.manager.o.reasoning = r }
@@ -131,7 +137,10 @@ export class Session {
           tools: [...selectTools(undefined, 0), ...(this.o.extraTools ?? []), ...(this.o.dynamicTools?.() ?? [])], signal: controller.signal, maxTurns: () => this.o.maxTurnsMain ?? 50, maxTokens: () => this.o.maxOutputTokens ?? 0, reasoning: this.o.reasoning ?? 'medium',
           ctx: { cwd: this.o.cwd, depth: 0, hooks: this.o.hooks, gate: this.manager.gate, registry: this.registry, agents: this.manager, shells: this.shells, stateDir: this.o.stateDir, loadImage: this.o.loadImage },
           drainNotifications: () => this.manager.drain(MAIN_ID),
-          drainInput: () => this.drainQueue(), retryDelaysMs: this.o.retryDelaysMs, checkAnswer: this.o.checkAnswer
+          drainInput: () => this.drainQueue(), retryDelaysMs: this.o.retryDelaysMs, checkAnswer: this.o.checkAnswer,
+          onPromptTokens: (p, est) => { this.calibration = calibrationRatio(p, est) },
+          onContextLimit: (limit) => this.o.onContextLimit?.(this.o.model, limit),
+          contextFit: () => { const limit = this.o.contextLimit?.(this.o.model) ?? 0; return limit ? { limit, ratio: this.calibration } : null }
         }, this.messages)
       } while (this.queue.length)
     } catch (e: any) {
@@ -193,7 +202,23 @@ export class Session {
   stop() { this.manager.cancelAll() }
 
   get history(): Message[] { return this.messages.slice(1) }
-  get tokenEstimate() { return estimateTokens(this.messages) }
+  /**
+   * Prompt size in provider tokens: our chars/4 estimate scaled by what the provider actually counted on the
+   * last call of this chat (see calibrationRatio). Auto-compact and the token meter use it.
+   */
+  get tokenEstimate() { return Math.round(estimateTokens(this.messages) * this.calibration) }
+  /** Provider tokens per estimated token, from the last model call (1 until a call reports usage). */
+  calibration = 1
+  /**
+   * Seeds calibration from a call recorded before this session object existed (a reopened chat). The history then
+   * may have grown by that call's reply and tools, so the ratio is computed against the history as it is now only
+   * when that still looks plausible (clamped by calibrationRatio).
+   */
+  calibrate(providerPrompt: number, _ts?: number) {
+    const est = estimateTokens(this.messages)
+    // the recorded prompt didn't include the last reply/tool results: compare against ~95% of today's estimate
+    this.calibration = calibrationRatio(providerPrompt, est * 0.95)
+  }
 
   /** The model compaction uses (Settings → Memory compaction), or the chat's own model. */
   get compactModel(): string { return this.o.compactModel?.().trim() || this.o.model }

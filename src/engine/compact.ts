@@ -2,6 +2,7 @@ import type { Message, ModelAdapter } from './types'
 import { COMPACT_TAG, isRealUser } from '../shared/fork'
 import { IMAGE_TOKENS, textOf } from './content'
 import { RECALL_NOTE_RE, recallNote, stripHints } from './recall'
+import { RETRY_DELAYS_MS, describeError, isTransient, retryDelay, sleep } from './retry'
 
 export interface Turn {
   /** 0-based index among the turns still in the live history. */
@@ -37,6 +38,26 @@ export const estimateTokens = (messages: Message[]) =>
     if (m.role !== 'user' || typeof m.content === 'string') return n + JSON.stringify(m).length / 4
     return n + m.content.reduce((k, p) => k + (p.type === 'text' ? p.text.length / 4 : p.type === 'file' ? p.file.text.length / 4 + p.file.pages * IMAGE_TOKENS : IMAGE_TOKENS), 8)
   }, 0))
+
+/**
+ * Tokens the provider actually counted vs our estimate, learned from the last model call ("calibration").
+ * The chars/4 estimate runs ~20% low on tool-heavy chats (a chat estimated at ~817k was 1,001,731 tokens to the provider).
+ * The ratio is clamped to 1–2.5 so one odd call can't make the estimate smaller or absurdly large.
+ */
+export function calibrationRatio(providerPrompt: number, estimated: number): number {
+  if (!(providerPrompt > 0) || !(estimated > 0)) return 1
+  return Math.min(2.5, Math.max(1, providerPrompt / estimated))
+}
+
+/** The prompt and the context limit a provider names when it refuses a prompt ("1001731 tokens > 1000000 maximum"), if it does. */
+export function overflowNumbers(e: any): { prompt: number; limit: number } | null {
+  const s = String(e?.message ?? e).replace(/,/g, '')
+  const m = /(\d{4,})\s*tokens?\s*>\s*(\d{4,})/i.exec(s)
+    ?? /maximum context length is (\d{4,})[^\d]+(?:you requested|resulted in|messages resulted in) (\d{4,})/i.exec(s)
+  if (!m) return null
+  const [a, b] = [Number(m[1]), Number(m[2])]
+  return /maximum context length/i.test(m[0]) ? { prompt: b, limit: a } : { prompt: a, limit: b }
+}
 
 /** The provider refused the request because the prompt exceeds the model's context window. */
 export const isContextOverflow = (e: any) => /prompt is too long|too many (input )?tokens|context (length|window)|maximum context|input is too long|exceeds the (model's )?(context|maximum)/i.test(String(e?.message ?? e))
@@ -127,10 +148,25 @@ export function normalizeClusters(clusters: Cluster[], turnIdx: number[]): Clust
   return out.sort((a, b) => a.turns[0] - b.turns[0])
 }
 
-export async function complete(adapter: ModelAdapter, model: string, messages: Message[], signal?: AbortSignal): Promise<string> {
-  let text = ''
-  for await (const d of adapter.stream({ model, messages, reasoning: 'off' }, signal ?? new AbortController().signal)) if (d.type === 'text') text += d.text
-  return text
+/**
+ * One-shot completion (summaries, topic grouping). A dropped connection ("terminated"), timeout, 429 or 5xx is tried
+ * again like a chat call (2 s, 5 s, 10 s); the error after the last try says how many tries were made.
+ */
+export async function complete(adapter: ModelAdapter, model: string, messages: Message[], signal?: AbortSignal, delays: number[] = RETRY_DELAYS_MS): Promise<string> {
+  const sig = signal ?? new AbortController().signal
+  for (let attempt = 1; ; attempt++) {
+    try {
+      let text = ''
+      for await (const d of adapter.stream({ model, messages, reasoning: 'off' }, sig)) if (d.type === 'text') text += d.text
+      return text
+    } catch (e: any) {
+      if (sig.aborted) throw e
+      if (!isTransient(e) || attempt > delays.length) {
+        throw attempt > 1 ? Object.assign(new Error(`${describeError(e)} (after ${attempt} tries)`, { cause: e }), e?.status !== undefined ? { status: e.status } : {}) : e
+      }
+      await sleep(retryDelay(attempt, delays), sig)
+    }
+  }
 }
 
 /** Asks the model to group turns by topic; falls back to lexical clustering on any failure. */
@@ -163,8 +199,34 @@ function transcript(t: Turn): string {
   return parts.join('\n')
 }
 
-export async function summarizeTurns(adapter: ModelAdapter, model: string, turns: Turn[], prior: string, signal?: AbortSignal): Promise<string> {
+/** Characters of transcript per summary request (~60k tokens): small enough for any model and quick to send. */
+export const SUMMARY_CHUNK_CHARS = 240_000
+
+/** Splits turns into consecutive groups whose transcripts stay under `maxChars` (a single larger turn is its own group). */
+export function chunkTurns(turns: Turn[], maxChars = SUMMARY_CHUNK_CHARS): Turn[][] {
+  const out: Turn[][] = []
+  let cur: Turn[] = [], size = 0
+  for (const t of turns) {
+    const n = transcript(t).length
+    if (cur.length && size + n > maxChars) { out.push(cur); cur = []; size = 0 }
+    cur.push(t); size += n
+  }
+  if (cur.length) out.push(cur)
+  return out
+}
+
+/**
+ * Summarizes `turns` into working memory. Long histories go in chunks of ~SUMMARY_CHUNK_CHARS: each chunk's
+ * summary is merged into the next, so no single request is large (a one-shot 393k-token request dropped mid-stream before).
+ */
+export async function summarizeTurns(adapter: ModelAdapter, model: string, turns: Turn[], prior: string, signal?: AbortSignal, maxChars = SUMMARY_CHUNK_CHARS): Promise<string> {
   if (!turns.length) return prior
+  let summary = prior
+  for (const chunk of chunkTurns(turns, maxChars)) summary = await summarizeChunk(adapter, model, chunk, summary, signal)
+  return summary
+}
+
+async function summarizeChunk(adapter: ModelAdapter, model: string, turns: Turn[], prior: string, signal?: AbortSignal): Promise<string> {
   const text = await complete(adapter, model, [
     { role: 'system', content: 'You compress conversation history into working memory for an AI agent that will continue the conversation.' },
     { role: 'user', content: `${prior ? `Existing summary of even earlier history (merge it in):\n${prior}\n\n` : ''}Summarize the turns below into a dense Markdown memory the agent can rely on instead of the raw turns. Keep: the user's goals and preferences, key facts and numbers, decisions and their reasons, files/paths/commands that matter, results of tool runs, and open questions or next steps. Group by topic. Omit pleasantries and dead ends unless they explain a decision. Be concise but lose nothing important.\n\n${turns.map(transcript).join('\n\n')}` }
@@ -217,10 +279,15 @@ export interface AutoCompactInput {
   keepRecent: number
   /** Minimum tokens that must be folded into the summary to be worth it. */
   minGain: number
+  /** The chat model's context window in provider tokens, when known (learned from a "prompt is too long" error); 0 = unknown. */
+  contextLimit?: number
 }
 
+/** Share of the model's context window at which a chat is compacted whatever the mode (except Off) or idle time. */
+export const CONTEXT_COMPACT_SHARE = 0.8
+
 export type AutoCompactDecision =
-  | { compact: true; reason: 'hard-limit' | 'idle' | 'no-wait'; gain: number }
+  | { compact: true; reason: 'context-limit' | 'hard-limit' | 'idle' | 'no-wait'; gain: number }
   | { compact: false; reason: 'off' | 'under-threshold' | 'too-few-turns' | 'small-gain' | 'cache-warm'; gain: number }
 
 /**
@@ -233,6 +300,8 @@ export function autoCompactDecision(i: AutoCompactInput): AutoCompactDecision {
   const cut = Math.max(0, i.turns.length - i.keepRecent)
   const gain = i.turns.slice(0, cut).reduce((n, t) => n + estimateTokens(t.messages), 0)
   if (i.mode === 'off') return { compact: false, reason: 'off', gain }
+  // near the model's real context window: compact now, or the next call is refused ("prompt is too long")
+  if (i.contextLimit && i.tokens >= i.contextLimit * CONTEXT_COMPACT_SHARE && cut > 0 && gain >= i.minGain) return { compact: true, reason: 'context-limit', gain }
   // Suggest still compacts past the hard limit: a chat that keeps growing would otherwise outgrow the model's context.
   if (i.mode === 'suggest' && !(i.hardLimit > 0 && i.tokens >= i.hardLimit)) return { compact: false, reason: 'off', gain }
   if (i.tokens <= i.threshold) return { compact: false, reason: 'under-threshold', gain }

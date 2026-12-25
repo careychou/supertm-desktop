@@ -2,7 +2,7 @@ import { servedModel } from '../shared/providers'
 import type { AnswerCheckHook, Message, ModelAdapter, Hooks } from './types'
 import type { ToolDef, ToolContext, ToolImage } from './tools/types'
 import { TOOL_IMAGE_TAG } from './content'
-import { estimateTokens, isContextOverflow, shrinkToolResults } from './compact'
+import { estimateTokens, isContextOverflow, overflowNumbers, shrinkToolResults } from './compact'
 import { Assembler } from './adapter/assemble'
 import { toSchemas } from './tools'
 import type { Semaphore } from './semaphore'
@@ -32,6 +32,12 @@ export interface LoopOptions {
   offlineDelaysMs?: number[]
   /** Checks a final answer before it is accepted; a returned note sends the model back for another turn. Absent = accept as is. */
   checkAnswer?: AnswerCheckHook
+  /** Called after each successful model call with the provider's prompt-token count and our estimate for the same messages (token calibration). */
+  onPromptTokens?: (providerPrompt: number, estimated: number) => void
+  /** The model's context window in provider tokens when known, and provider tokens per estimated token; re-read every call. */
+  contextFit?: () => { limit: number; ratio: number } | null
+  /** Called when the provider names the model's context limit in a "prompt is too long" error. */
+  onContextLimit?: (limit: number) => void
 }
 
 export class AbortedError extends Error { constructor() { super('cancelled') } }
@@ -65,7 +71,11 @@ async function callModel(o: LoopOptions, messages: Message[]): Promise<Reply> {
           if (d.type === 'text') { streamed = true; o.hooks.onEvent({ kind: 'text', agentId: o.agentId, text: d.text }) }
           else if (d.type === 'reasoning') { streamed = true; if (o.reasoning !== 'off') o.hooks.onEvent({ kind: 'reasoning', agentId: o.agentId, text: d.text }) }
           else if (d.type === 'decision') o.hooks.onEvent({ kind: 'decision', agentId: o.agentId, ...d.report })
-          else if (d.type === 'usage') o.hooks.onEvent({ kind: 'usage', agentId: o.agentId, model: servedModel(o.model, d.model), prompt: d.prompt, completion: d.completion, cached: d.cached, cacheWrite: d.cacheWrite })
+          else if (d.type === 'usage') {
+            // the provider's own prompt count calibrates our token estimate (prompt = uncached input + cached reads)
+            if (d.prompt > 0) o.onPromptTokens?.(d.prompt, estimateTokens(messages))
+            o.hooks.onEvent({ kind: 'usage', agentId: o.agentId, model: servedModel(o.model, d.model), prompt: d.prompt, completion: d.completion, cached: d.cached, cacheWrite: d.cacheWrite })
+          }
         }
         const msg: Reply = asm.message()
         if (asm.finishReason === 'length') msg.truncated = true
@@ -137,14 +147,42 @@ async function runTool(o: LoopOptions, call: { id: string; function: { name: str
 }
 
 /** callModel; when the prompt overflows the context window, cuts oversized tool results (to 60% of the estimate) and tries once more. */
+/** Tries for a prompt the provider says is too long; each try cuts tool results harder. */
+export const OVERFLOW_ATTEMPTS = 3
+
+/**
+ * callModel; when the provider refuses the prompt as too long, cuts oversized tool results and tries again, up to
+ * OVERFLOW_ATTEMPTS times. The target uses the provider's own numbers when it gives them ("1001731 tokens > 1000000"):
+ * the prompt is cut to ~85% of the limit (then 70%, 55%), scaled into our estimate's units, instead of a guess.
+ * Each later try also cuts smaller results (4000 → 2000 → 1000 chars kept).
+ */
+/** Runs that already showed the near-limit note (one note per run, not per call). */
+const trimNoted = new WeakSet<LoopOptions>()
+
 async function callModelFitting(o: LoopOptions, messages: Message[]): Promise<Reply> {
-  try { return await callModel(o, messages) } catch (e) {
-    if (!isContextOverflow(e) || o.signal.aborted) throw e
+  // known window: trim old tool results BEFORE sending once the prompt passes 90% of it, instead of waiting for a refusal
+  const fit = o.contextFit?.()
+  if (fit && fit.limit > 0) {
     const before = estimateTokens(messages)
-    const n = shrinkToolResults(messages, Math.round(before * 0.6))
-    if (!n) throw e
-    o.hooks.onEvent({ kind: 'error', agentId: o.agentId, message: `The conversation was too long for the model. Cut ${n} oversized tool result${n > 1 ? 's' : ''} (~${Math.round(before / 1000)}k → ~${Math.round(estimateTokens(messages) / 1000)}k tokens) and tried again.` })
-    return callModel(o, messages)
+    if (before * fit.ratio > fit.limit * 0.9) {
+      const n = shrinkToolResults(messages, Math.round((fit.limit * 0.75) / fit.ratio))
+      if (n && !trimNoted.has(o)) trimNoted.add(o), o.hooks.onEvent({ kind: 'error', agentId: o.agentId, message: `This chat is near the model's ${fit.limit.toLocaleString('en-US')}-token limit. Shortened ${n} older tool result${n > 1 ? 's' : ''} (~${Math.round((before * fit.ratio) / 1000)}k → ~${Math.round((estimateTokens(messages) * fit.ratio) / 1000)}k tokens) before sending. Compact this chat to keep going.` })
+    }
+  }
+  for (let attempt = 1; ; attempt++) {
+    try { return await callModel(o, messages) } catch (e) {
+      if (!isContextOverflow(e) || o.signal.aborted || attempt > OVERFLOW_ATTEMPTS) throw e
+      const before = estimateTokens(messages)
+      const nums = overflowNumbers(e)
+      if (nums) o.onContextLimit?.(nums.limit)
+      const share = [0.85, 0.7, 0.55][attempt - 1]
+      // provider tokens → our estimate's units: scale by estimate/provider for the same prompt
+      const target = nums ? Math.round(nums.limit * share * (before / nums.prompt)) : Math.round(before * [0.6, 0.45, 0.3][attempt - 1])
+      const n = shrinkToolResults(messages, target, [4000, 2000, 1000][attempt - 1])
+      if (!n) throw e
+      const why = nums ? ` (the model allows ${nums.limit.toLocaleString('en-US')} tokens; the request had ${nums.prompt.toLocaleString('en-US')})` : ''
+      o.hooks.onEvent({ kind: 'error', agentId: o.agentId, message: `The conversation was too long for the model${why}. Cut ${n} oversized tool result${n > 1 ? 's' : ''} (~${Math.round(before / 1000)}k → ~${Math.round(estimateTokens(messages) / 1000)}k tokens) and tried again${attempt > 1 ? ` (try ${attempt + 1} of ${OVERFLOW_ATTEMPTS + 1})` : ''}. Compact this chat to keep going.` })
+    }
   }
 }
 

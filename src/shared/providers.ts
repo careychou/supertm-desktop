@@ -400,6 +400,26 @@ export function orphanToPrimary(model: string, ids: string[]): string {
   const { provider, model: bare } = splitModel(model)
   return provider && !ids.includes(provider) ? bare : model
 }
+/**
+ * The compaction model to use: a model on a disabled or removed provider (e.g. `default::google/gemini-3.8-flash`
+ * after the `default` endpoint was turned off) is moved to the same model name on an enabled provider that lists it,
+ * else to `fallback` (the brand default). Empty stays empty ("same as the chat's model").
+ */
+export function resolveCompactModel(model: string, providers: ProviderEntry[], fallback: string): string {
+  if (!model) return model
+  const enabled = providers.filter((p) => p.enabled !== false)
+  const home = providers[0]?.id
+  const { provider, model: bare } = splitModel(model)
+  const owner = provider ?? home
+  if (enabled.some((p) => p.id === owner)) return model
+  const lists = (p: ProviderEntry, m: string) => (p.models ?? []).includes(m) || (p.deployments ?? []).includes(m)
+  const pick = (m: string) => {
+    const p = enabled.find((x) => lists(x, m))
+    return p ? (p.id === home ? m : qualify(p.id, m)) : null
+  }
+  return pick(bare) ?? pick(fallback) ?? fallback
+}
+
 /** Keeps the provider prefix of the requested id but names the model that actually served it (`azure::recipe_bot` + `gpt-4.1-mini` → `azure::gpt-4.1-mini`). */
 export function servedModel(requested: string, served?: string): string {
   if (!served) return requested

@@ -30,7 +30,6 @@ export function SettingsModal({ cwd, folders, onClose, initialTab }: { cwd: stri
     setHealth(r.error ? `✗ ${r.error}` : `✓ ${r.models.length} models from ${r.groups.filter((g) => !g.error).length} provider(s)`)
   }
   const tabs: Array<[Tab, string]> = [['providers', 'Model providers'], ['general', 'General'], ['office', 'MS Office'], ['mcp', 'MCP servers'], ['compaction', 'Memory compaction'], ['decision', 'Decision checks'], ['skills', 'Skills & agents'], ['sync', 'Sync sessions'], ['about', 'About']]
-  const compactKnown = !s.compactModel || groups.some((g) => g.models.includes(s.compactModel))
   return (
     <Dialog id="settings" className="settings" onClose={onClose} head={
       <div className="tabs">{tabs.map(([k, label]) => <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{label}</button>)}</div>
@@ -113,7 +112,6 @@ export function SettingsModal({ cwd, folders, onClose, initialTab }: { cwd: stri
             <label><Lbl text="Compaction model (summaries and topic grouping)" tip="The model that writes the summary when older turns are compacted, and groups turns by topic in the compact dialog." ex="Pick a fast model like Haiku or Flash: summaries come back quicker and cheaper than with the chat's large model." />
               <select value={s.compactModel} onChange={(e) => set('compactModel', e.target.value)}>
                 <option value="">Same as the chat's model</option>
-                {!compactKnown && <option value={s.compactModel}>{s.compactModel} (not listed)</option>}
                 {groups.map((g) => (
                   <optgroup key={g.provider} label={g.name}>{g.models.map((m) => <option key={m} value={m}>{bareModel(m)}</option>)}</optgroup>
                 ))}
@@ -143,7 +141,8 @@ export function SettingsModal({ cwd, folders, onClose, initialTab }: { cwd: stri
               <label><Lbl text="Compact anyway above (tokens)" tip="Above this size, compact even if the chat is active and the cache is warm, because the chat is getting slow and expensive. Also applies when Long chats = Suggest, so a chat can't outgrow the model's context window. 0 = always wait for idle (and never compact in Suggest mode)." ex="At 120000, a 130k-token chat compacts right away instead of waiting." /><input type="number" min={0} step={10000} value={s.compactHardLimit} onChange={(e) => set('compactHardLimit', Number(e.target.value))} /></label>
               <label><Lbl text="Minimum saving (tokens)" tip="Skip compaction if the turns that would be summarized are smaller than this. Small compactions cost more in cache rebuilding than they save." ex="At 20000, if only 8k tokens of older turns could be summarized, nothing happens." /><input type="number" min={0} step={5000} value={s.compactMinGain} onChange={(e) => set('compactMinGain', Number(e.target.value))} /></label>
             </div>
-            <div className="muted small">Rule: compact when the chat is over the threshold <b>and</b> at least the minimum saving would be summarized <b>and</b> (it has been idle for the wait time <b>or</b> it is over the hard limit).</div>
+            <div className="muted small">Rule: compact when the chat is over the threshold <b>and</b> at least the minimum saving would be summarized <b>and</b> (it has been idle for the wait time <b>or</b> it is over the hard limit). Whatever these say (except Do nothing), a chat at 80% of its model's context window is compacted before the next prompt; Pearl learns each model's window the first time the provider says a prompt is too long.</div>
+            {s.compactHardLimit > 0 && s.compactHardLimit < s.compactThreshold && <div className="warn small">Compact anyway above ({s.compactHardLimit.toLocaleString('en-US')}) is below the threshold ({s.compactThreshold.toLocaleString('en-US')}), so it has no effect: nothing compacts until the threshold. Set it above the threshold, for example {Math.round(s.compactThreshold * 1.25).toLocaleString('en-US')}.</div>}
           </div>
         )}
         {tab === 'decision' && <DecisionTab s={s} setS={setS} groups={groups} />}
