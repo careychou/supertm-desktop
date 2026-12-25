@@ -6,7 +6,7 @@ import { estimateTokens, isContextOverflow, shrinkToolResults } from './compact'
 import { Assembler } from './adapter/assemble'
 import { toSchemas } from './tools'
 import type { Semaphore } from './semaphore'
-import { RETRY_DELAYS_MS, describeError, isNetworkError, isTransient, retryDelay, sleep } from './retry'
+import { OFFLINE_DELAYS_MS, RETRY_DELAYS_MS, describeError, isConnectError, isNetworkError, isTransient, retryDelay, sleep } from './retry'
 
 export interface LoopOptions {
   agentId: string
@@ -28,6 +28,8 @@ export interface LoopOptions {
   drainInput?: () => Message[]
   /** Waits between tries of a failed model call (default RETRY_DELAYS_MS); its length + 1 is the number of tries. For tests. */
   retryDelaysMs?: number[]
+  /** Extra waits when every try failed to connect (default OFFLINE_DELAYS_MS; none when retryDelaysMs is set, e.g. in tests). */
+  offlineDelaysMs?: number[]
   /** Checks a final answer before it is accepted; a returned note sends the model back for another turn. Absent = accept as is. */
   checkAnswer?: AnswerCheckHook
 }
@@ -47,9 +49,11 @@ async function callModel(o: LoopOptions, messages: Message[]): Promise<Reply> {
   const release = await o.sem.acquire(o.signal)
   try {
     const delays = o.retryDelaysMs ?? RETRY_DELAYS_MS
-    const attempts = delays.length + 1
+    const offline = o.offlineDelaysMs ?? (o.retryDelaysMs ? [] : OFFLINE_DELAYS_MS)
+    let attempts = delays.length + 1
     let lastErr: any
     let tried = 0
+    let waiting = false
     for (let attempt = 1; attempt <= attempts; attempt++) {
       tried = attempt
       const asm = new Assembler()
@@ -69,9 +73,13 @@ async function callModel(o: LoopOptions, messages: Message[]): Promise<Reply> {
       } catch (e: any) {
         if (o.signal.aborted) throw new AbortedError()
         lastErr = e
-        if (!isTransient(e) || attempt === attempts) break
-        const delayMs = retryDelay(attempt, delays)
-        o.hooks.onEvent({ kind: 'retry', agentId: o.agentId, attempt: attempt + 1, of: attempts, delayMs, reason: describeError(e), discarded: streamed })
+        if (!isTransient(e)) break
+        // every normal try failed to connect: keep waiting for the network rather than ending the run
+        if (attempt === attempts && !waiting && offline.length && isConnectError(e)) { waiting = true; attempts += offline.length }
+        if (attempt === attempts) break
+        const delayMs = waiting && attempt > delays.length ? retryDelay(attempt - delays.length, offline) : retryDelay(attempt, delays)
+        const reason = waiting && attempt >= delays.length + 1 ? `Can't reach the model (${describeError(e)}); waiting for the connection` : describeError(e)
+        o.hooks.onEvent({ kind: 'retry', agentId: o.agentId, attempt: attempt + 1, of: attempts, delayMs, reason, discarded: streamed })
         try { await sleep(delayMs, o.signal) } catch { throw new AbortedError() }
       }
     }

@@ -8,6 +8,8 @@ const SCOPE = 'https://www.googleapis.com/auth/cloud-platform'
 const TOKEN_URI = 'https://oauth2.googleapis.com/token'
 /** Access tokens live ~60 min; refresh after 40 to stay clear of expiry. */
 const TTL_MS = 40 * 60_000
+/** How long a token can still be used when a refresh fails (Google access tokens last 60 min; keep a margin). */
+const VALID_MS = 55 * 60_000
 
 const b64url = (b: Buffer | string) => Buffer.from(b).toString('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_')
 
@@ -37,9 +39,17 @@ export class VertexAuth {
   async token(force = false): Promise<string> {
     if (!force && this.cached && Date.now() - this.cached.at < TTL_MS) return this.cached.value
     this.inflight ??= this.mint().finally(() => { this.inflight = undefined })
-    const value = await this.inflight
-    this.cached = { value, at: Date.now() }
-    return value
+    try {
+      const value = await this.inflight
+      this.cached = { value, at: Date.now() }
+      return value
+    } catch (e) {
+      // A routine refresh (after 40 min) that can't reach Google's sign-in server keeps using the token we
+      // have while it is still valid (Google issues them for 60 min), so a brief network blip doesn't stop a run.
+      // A forced refresh (after a 401) has no such fallback.
+      if (!force && this.cached && Date.now() - this.cached.at < VALID_MS) return this.cached.value
+      throw e
+    }
   }
 
   private keyFile(): string | null {

@@ -11,6 +11,14 @@ export const MODEL_ATTEMPTS = 4
 /** Wait before try 2, 3, 4… (a little jitter is added so parallel sub-agents do not retry in step). */
 export const RETRY_DELAYS_MS = [2_000, 5_000, 10_000]
 
+/**
+ * After the normal tries, a model call that could not even CONNECT (offline, Wi-Fi or VPN switching, DNS down)
+ * keeps waiting this long between further tries, about 5 minutes in all, instead of ending the run. Nothing
+ * reached the provider, so trying again cannot duplicate work.
+ */
+export const OFFLINE_DELAYS_MS = [15_000, 30_000, 30_000, 60_000, 60_000, 60_000, 60_000]
+
+const CONNECT_CODES = /^(UND_ERR_CONNECT_TIMEOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|ENETDOWN|EHOSTUNREACH|EADDRNOTAVAIL)$/
 const NETWORK_CODES = /^(ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE|ETIMEDOUT|ENETUNREACH|ENETDOWN|EHOSTUNREACH|EAI_AGAIN|UND_ERR_[A-Z_]+|ERR_STREAM_PREMATURE_CLOSE)$/
 const NETWORK_MESSAGES = /^(terminated|fetch failed|other side closed|socket hang up|network error|premature close)$|ECONNRESET|ETIMEDOUT|UND_ERR_/i
 /** Provider errors sent inside a 200 stream that mean "busy, try later". */
@@ -26,6 +34,11 @@ function chain(e: unknown): any[] {
 /** A dropped or refused connection rather than an answer from the provider. */
 export function isNetworkError(e: unknown): boolean {
   return chain(e).some((c) => (typeof c?.code === 'string' && NETWORK_CODES.test(c.code)) || (typeof c?.message === 'string' && NETWORK_MESSAGES.test(c.message.trim())))
+}
+
+/** The request never reached the server: the connection itself failed (see OFFLINE_DELAYS_MS). */
+export function isConnectError(e: unknown): boolean {
+  return chain(e).some((c) => typeof c?.code === 'string' && CONNECT_CODES.test(c.code)) || /Connect Timeout Error|getaddrinfo E(NOTFOUND|AI_AGAIN)/i.test(describeError(e))
 }
 
 /**

@@ -99,3 +99,35 @@ describe('Retry after a run fails on the model call', () => {
     expect(plain).toEqual([{ t: 'error', text: 'bad key' }])
   })
 })
+
+describe('Waiting for the connection, and Retry staying visible', () => {
+  it('keeps trying past the normal four tries while it cannot connect, then finishes the run', async () => {
+    const events: AgentEvent[] = []
+    const hooks: Hooks = { onEvent: (e) => events.push(e), requestPermission: async () => 'allow', askUser: async () => '' }
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'offline-'))
+    const adapter = new Scripted([...fourTimeouts(), connectTimeout(), connectTimeout(), say('Back online.')])
+    const { runLoop } = await import('../src/engine/loop')
+    const { Semaphore } = await import('../src/engine/semaphore')
+    const text = await runLoop({ agentId: 'main', model: 'm', adapter, sem: new Semaphore(1), hooks, tools: [], signal: new AbortController().signal, maxTurns: 5,
+      ctx: { cwd, depth: 0, hooks } as any, retryDelaysMs: [1, 1, 1], offlineDelaysMs: [1, 1, 1] }, [{ role: 'user', content: 'hi' }])
+    expect(text).toBe('Back online.')
+    const retries = events.filter((e): e is Extract<AgentEvent, { kind: 'retry' }> => e.kind === 'retry')
+    expect(retries).toHaveLength(6)
+    expect(retries.at(-1)!.reason).toMatch(/waiting for the connection/)
+  })
+
+  it('does not wait on errors that did connect (a dropped reply still stops after four tries)', async () => {
+    const dropped = () => Object.assign(new TypeError('terminated'), { cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }) })
+    const { isConnectError } = await import('../src/engine/retry')
+    expect(isConnectError(dropped())).toBe(false)
+    expect(isConnectError(connectTimeout())).toBe(true)
+  })
+
+  it('a stray item after the error card no longer hides Retry; a new prompt does', async () => {
+    const { retryCardIndex: lastErr } = await import('../src/renderer/src/state')
+    const base: Item[] = [{ t: 'user', text: 'go' } as Item, { t: 'error', text: 'Lost the connection…', retry: true } as Item]
+    expect(lastErr(base)).toBe(1)
+    expect(lastErr([...base, { t: 'assistant', agentId: 'main', text: '', reasoning: 'stray' } as Item])).toBe(1)
+    expect(lastErr([...base, { t: 'user', text: 'continue' } as Item])).toBe(-1)
+  })
+})

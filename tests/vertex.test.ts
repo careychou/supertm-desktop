@@ -383,3 +383,18 @@ describe('Vertex model lines', () => {
     ])
   })
 })
+
+describe('Vertex sign-in token', () => {
+  it('keeps using a still-valid token when a routine refresh cannot reach Google', async () => {
+    const { VertexAuth } = await import('../src/engine/adapter/vertex-auth')
+    const a = new VertexAuth('') as any
+    let n = 0
+    a.mint = async () => { if (++n === 1) return 'tok1'; throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } }) }
+    expect(await a.token()).toBe('tok1')
+    a.cached.at = Date.now() - 45 * 60_000 // past the 40-minute refresh, still inside its hour
+    expect(await a.token()).toBe('tok1')
+    await expect(a.token(true)).rejects.toThrow('fetch failed') // after a 401 there is no fallback
+    a.cached.at = Date.now() - 58 * 60_000 // too close to expiry
+    await expect(a.token()).rejects.toThrow('fetch failed')
+  })
+})

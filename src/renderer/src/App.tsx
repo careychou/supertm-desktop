@@ -212,16 +212,22 @@ export function App() {
   const open = async (id: string) => {
     if (id === current?.id) return
     await persistCurrent()
+    // From here on the old chat's events must go to its background view, not to the screen: currentRef is
+    // otherwise only updated on the next render, and an event arriving in between (a running chat streams
+    // many) was drawn into the chat being opened, e.g. a stray Thought after an error card that hid Retry.
+    currentRef.current = null
     const r = await window.desk.openSession(id)
     const bg = bgRef.current.get(id)
     bgRef.current.delete(id)
     const its = bg ? bg.items : withTurnTimes(r.items as Item[], r.turnTimes)
+    currentRef.current = r.session
     setCurrent(r.session); setItems(r.busy ? its : settle(its)); setBusy(r.busy); setPerms(r.busy ? bg?.perms ?? [] : []); setAsks(r.busy ? bg?.asks ?? [] : []); setTokens(bg?.tokens ?? r.tokens)
     stick.current = true
   }
 
   const newChat = async (folder: string) => {
     await persistCurrent()
+    currentRef.current = null
     if (folder) setDraftCwd(folder)
     setCurrent(null); setItems([]); setBusy(false); setPerms([]); setAsks([]); setFolderMenu(false); setDraftEffort(null); setDraftMode(null); setDraftMem(emptyMemory()); setTokens(0)
   }

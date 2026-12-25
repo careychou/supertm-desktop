@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { decisionMarkdown } from '../../../shared/decision-view'
-import type { Item } from '../state'
+import { retryCardIndex, type Item } from '../state'
 import { Markdown } from '../Markdown'
 import { ExcelResult } from './ExcelViews'
 import { OfficeResult } from './OfficeViews'
@@ -225,6 +225,7 @@ export function ItemList({ items, live, onFork, onRetry }: { items: Item[]; live
   const turnEnds = new Map<number, number>()
   let turn = -1
   items.forEach((it, i) => { if (it.t === 'user') turn++; turnOf[i] = turn; turnEnds.set(turn, i) })
+  const lastErr = retryCardIndex(items)
   return (
     <>
       {segments(items).map((sg) => {
@@ -258,7 +259,7 @@ export function ItemList({ items, live, onFork, onRetry }: { items: Item[]; live
           case 'agent': return <AgentCard it={it} />
           case 'error': return (
             <div className="err">{it.text}
-              {it.retry && onRetry && !live && isLast && <div className="err-actions"><button onClick={onRetry} title="Ask the model again for this reply. Your prompt and the work so far are kept; nothing is sent twice">↻ Retry</button></div>}
+              {it.retry && onRetry && !live && sg.i === lastErr && <div className="err-actions"><button onClick={onRetry} title="Ask the model again for this reply. Your prompt and the work so far are kept; nothing is sent twice">↻ Retry</button></div>}
             </div>)
           case 'retry': return <div className="retry" role="status"><span className="spinner" /> {it.text}</div>
           case 'compact': return <CompactMarker it={it} />

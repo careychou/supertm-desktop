@@ -57,7 +57,8 @@ export function applyEvent(prev: Item[], e: AgentEvent): Item[] {
       // What the failed try streamed never reached the conversation: drop it.
       const last = c[c.length - 1]
       if (e.discarded && last?.t === 'assistant' && last.agentId === e.agentId && !last.closed) c.pop()
-      c.push({ t: 'retry', agentId: e.agentId, text: `${e.reason}. Trying again in ${Math.max(1, Math.round(e.delayMs / 1000))}s (try ${e.attempt} of ${e.of})…` })
+      const secs = Math.max(1, Math.round(e.delayMs / 1000))
+      c.push({ t: 'retry', agentId: e.agentId, text: /waiting for the connection$/.test(e.reason) ? `${e.reason}. Next try in ${secs}s; your work is kept…` : `${e.reason}. Trying again in ${secs}s (try ${e.attempt} of ${e.of})…` })
       break
     }
     case 'text':
@@ -117,6 +118,16 @@ export function applyEvent(prev: Item[], e: AgentEvent): Item[] {
       break
   }
   return items
+}
+
+/**
+ * Index of the error card that offers Retry: the chat's last error with no prompt after it, or -1. Items that
+ * arrive after the card (a late event, a decision note) don't hide it; the engine checks there is still a reply to ask for.
+ */
+export function retryCardIndex(items: Item[]): number {
+  let i = -1
+  items.forEach((it, k) => { if (it.t === 'error') i = k; else if (it.t === 'user') i = -1 })
+  return i
 }
 
 /** Marks anything still "running" as interrupted (used when loading a saved session). */
