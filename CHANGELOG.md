@@ -1,5 +1,46 @@
 # Release notes
 
+## 1.4.15
+
+Brings SuperTM up to date with the latest features and fixes: Retry after a lost connection, waiting out network outages, chat search (⌘K / ⌘F), LaTeX math, and bug fixes for memory compaction and HTTP failures.
+
+### Bug fixes: memory compaction and HTTP failures
+This release fixes long chats that failed with **"HTTP 400: prompt is too long: … tokens > 1000000 maximum"**, **"Auto-compact failed: terminated"**, and **"The conversation was too long for the model…"** loops. There are no new features.
+
+#### HTTP failures
+- **"Prompt is too long" now recovers instead of failing.** When the provider refuses a prompt and names its limit (for example *1001731 tokens > 1000000*), the app cuts old tool results down to about 85% of that limit, not a guess. It tries up to 3 more times, cutting harder each time. Before, it cut once by a guessed amount, which was often too little. The note now shows the model's limit and the request size
+- **The app stays under a model's limit after the first refusal.** The app remembers each model's limit from the provider's error. From then on it shortens old tool results before sending once a chat passes 90% of that limit, so the provider doesn't refuse the request. It shows one note per run
+- **Compaction calls retry dropped connections.** Summaries and topic grouping now retry "terminated", timeouts, 429 and 5xx errors like chat calls do (waiting 2 s, 5 s, then 10 s). If every try fails, the error says how many tries were made
+
+#### Memory compaction
+- **Token counts match the provider's.** The app's character-based estimate ran about 20% low on tool-heavy chats: a chat shown at ~817k was over 1,000,000 tokens to the provider. The token meter and auto-compact now use the provider's own count from the chat's last call, also when you reopen a chat
+- **Long histories are summarized in parts.** Compaction now sends about 60k tokens of history at a time and folds each part's summary into the next. Before, it sent everything at once, and one 393k-token request dropped mid-stream
+- **Compaction before the model's limit.** Unless Long chats is *Do nothing*, a chat that reaches 80% of its model's limit is compacted before your next prompt, whatever the threshold and idle settings say
+- **The compaction model no longer points at a disabled provider.** A compaction model on a provider that is turned off used to fall back quietly to the chat's large model. The app now moves it to the same model on an enabled provider that lists it, or else to "Same as the chat's model". The "(not listed)" choice is gone from Settings → Memory compaction
+- **Settings warns about a hard limit below the threshold.** When *Compact anyway above* is set below *Threshold*, it has no effect, and Settings now says so and suggests a value
+
+### LaTeX math is drawn as equations
+- **Equations render instead of showing raw LaTeX.** Math in replies (and in tool results and release notes) is drawn with KaTeX: `$…$` and `\(…\)` inside a line, `$$…$$` and `\[…\]` as a centred block. Fractions, sums, integrals, subscripts and `\text{…}` all display as they would in a paper
+- **See the original LaTeX with one click.** Hover a message that has math and click **TeX Show LaTeX** at its top right to switch every equation in that message to its source (to copy or check it); **∑ Show math** switches back. Hovering an equation also shows its LaTeX
+- **Dollar amounts stay text.** "$5 and $10", `\$`, and anything in code are left alone. LaTeX that can't be drawn shows as its source in red instead of breaking the message
+
+### Search your chats (⌘K) and find in a chat (⌘F)
+- **Search all chats from the sidebar.** A search box sits under **New chat** (press **⌘K** to jump to it). As you type it lists chats whose name has every word, then turns from any chat whose prompt or answer has them, grouped by chat with the turn number, the date and a snippet with the words highlighted. Words match from their start, so *rank* finds *ranking*. Press **Esc** to clear it and get the sidebar back
+- **Open a chat right at the turn.** Clicking a turn in the results opens that chat at the turn, with the words already highlighted
+- **Find in the open chat with ⌘F,** like a browser: every match is highlighted, **Enter** / **⇧Enter** (or ↓ ↑) steps through them, and the count shows which turn you are on. Turns with a match get an amber tick on the turn rail, so you can see where a topic comes up and click straight there. **Esc** closes it
+- Sidebar search covers prompts and final answers, not tool output. ⌘F searches the text shown in the chat; collapsed tool calls and thinking are skipped unless you expand them
+
+### Retry stays available, and a network outage no longer stops the run
+- **Retry was sometimes missing after a connection error.** When you switched between chats while another chat was still working, a few moments of that chat's output (usually a Thought) could land in the chat you were opening, right after its error card. The Retry button only shows on the last item, so it disappeared and you had to type *continue*. Events from a chat now always go to that chat, and Retry shows on the last error card as long as no new prompt follows it
+- **Waiting for the network instead of stopping.** When every try fails because the model can't be reached at all (no connection, Wi-Fi or VPN switching, the sign-in server timing out), the run keeps waiting and tries again for about 5 more minutes, showing *Can't reach the model… waiting for the connection*. As soon as the network is back it carries on by itself. Errors from a model that did answer (a dropped reply, rate limiting, a server error) keep the usual four tries and the Retry button
+- **A short sign-in blip no longer interrupts work.** The app refreshes its Google sign-in token every 40 minutes; if that refresh can't reach Google, it keeps using the current token while it is still valid instead of failing the model call
+
+### Retry button when the model can't be reached
+- **A failed run can be retried in one click.** When a reply fails because the connection to the model was lost (for example *Lost the connection to the model 4 times in a row… UND_ERR_CONNECT_TIMEOUT*), or the provider was busy (rate limit, 5xx, overloaded), the error card now has a **↻ Retry** button. Before, you had to type your message again
+- **Nothing is sent twice.** Retry asks the model again for the reply it could not give. Your prompt is not added again, and tool results from before the failure are kept, so work already done is not redone
+- **Only where it helps.** Errors that a retry can't fix (a rejected request, a missing key) show no button. The button is on the last error of a chat only, and stays there after you reopen the chat. If Retry fails again, a new error card with its own Retry appears
+- These outages are usually your network or ISP, not the model: the app could not connect to the model endpoint at all
+
 ## 1.4.14
 
 ### Decision model: ask a chat yes/no, pick-one, score and rank questions
