@@ -1,7 +1,9 @@
-import { createContext, useContext, useLayoutEffect, useMemo, useRef, type MouseEvent } from 'react'
+import { createContext, useContext, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import { Marked } from 'marked'
 import DOMPurify from 'dompurify'
 import hljs from 'highlight.js/lib/common'
+import 'katex/dist/katex.min.css'
+import { mathExtension } from './math'
 
 const MEDIA = /^desk-media:\/\/media\//
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
@@ -33,6 +35,17 @@ const md = new Marked({
   }
 })
 
+/** Math is rendered with KaTeX unless the message is switched to show its LaTeX source; parsing is synchronous, so one shared flag is enough. */
+const math = { source: false, seen: false }
+md.use(mathExtension(math))
+
+/** Parse markdown to sanitized HTML; `hasMath` says whether any LaTeX was found. */
+export function renderMarkdown(text: string, showTex = false): { html: string; hasMath: boolean } {
+  math.source = showTex; math.seen = false
+  const raw = md.parse(fixSpacedLinks(text)) as string
+  return { html: DOMPurify.sanitize(raw, { ALLOWED_URI_REGEXP: URI_OK }), hasMath: math.seen }
+}
+
 /** [name](/path with spaces.html) is not a markdown link until the path is in angle brackets; models forget, so add them. */
 const fixSpacedLinks = (s: string) => s.replace(/\]\(((?:\/|~\/|\.\.?\/)[^()<>"'\n]* [^()<>"'\n]*)\)/g, (_m, p: string) => `](<${p.trim()}>)`)
 
@@ -55,7 +68,8 @@ const localHref = (h: string) => /^(file|computer):/i.test(h) || !/^[a-z][a-z0-9
 export function Markdown({ text }: { text: string }) {
   const cwd = useContext(CwdContext)
   const ref = useRef<HTMLDivElement>(null)
-  const html = useMemo(() => DOMPurify.sanitize(md.parse(fixSpacedLinks(text)) as string, { ALLOWED_URI_REGEXP: URI_OK }), [text])
+  const [showTex, setShowTex] = useState(false)
+  const { html, hasMath } = useMemo(() => renderMarkdown(text, showTex), [text, showTex])
 
   // Backticked paths that exist on disk become links; links to local files get the open hint.
   useLayoutEffect(() => {
@@ -87,5 +101,13 @@ export function Markdown({ text }: { text: string }) {
     void window.desk.openPath(p, cwd, e.metaKey || e.altKey).then((r) => { if (!r.ok) toast(r.error ?? 'Could not open that file.'); else if (r.revealed && !(e.metaKey || e.altKey)) toast('Shown in Finder.') })
   }
 
-  return <div ref={ref} className="md" onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />
+  const body = <div ref={ref} className="md" onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />
+  if (!hasMath) return body
+  return (
+    <div className="md-math">
+      <button className={`tex-toggle${showTex ? ' on' : ''}`} onClick={() => setShowTex((v) => !v)}
+        title={showTex ? 'Show the equations rendered' : 'Show the original LaTeX source of the equations'}>{showTex ? '∑ Show math' : 'TeX Show LaTeX'}</button>
+      {body}
+    </div>
+  )
 }
